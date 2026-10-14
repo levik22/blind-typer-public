@@ -1,0 +1,27 @@
+{
+  "language": "ru",
+  "mode": "test",
+  "test_submode": "words",
+  "time_limit": 30,
+  "word_limit": 10,
+  "target_wpm": 40,
+  "unlocked_en": [
+    "e",
+    "n",
+    "i",
+    "t",
+    "r",
+    "l"
+  ],
+  "unlocked_ru": [
+    "о",
+    "а",
+    "е",
+    "и",
+    "н",
+    "т"
+  ],
+  "high_scores": {
+    "test_ru": 48
+  }
+}
