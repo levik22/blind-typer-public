@@ -4,7 +4,7 @@ import (
 	"image/color"
 )
 
-// HexColor creates a color.RGBA from hex string like "#0F172A" or "0F172A".
+// HexColor creates a color.RGBA from hex string like "#161618" or "161618".
 func HexColor(hex string) color.RGBA {
 	if len(hex) > 0 && hex[0] == '#' {
 		hex = hex[1:]
@@ -68,47 +68,65 @@ func InterpolateColor(c1, c2 color.RGBA, t float32) color.RGBA {
 	}
 }
 
-// Theme color definitions for dark blue-graphite palette.
+// Theme color definitions for Apple macOS native dark palette.
 var (
-	// Background and surface
-	ColorBg         = HexColor("#0F172A") // Deep slate/blue background
-	ColorSurface    = HexColor("#1E293B") // Surface / Cards
-	ColorSurfaceSub = HexColor("#162032") // Secondary surface
-	ColorSurfaceAct = HexColor("#334155") // Active surface / hover
-	ColorBorder     = HexColor("#334155") // Subtle border
-	ColorBorderSub  = HexColor("#233147") // Very subtle border
+	// macOS Window & Surface Materials
+	ColorBg         = HexColor("#161618") // macOS Dark Slate Window Background
+	ColorSurface    = HexColor("#222226") // Elevated card / panel material
+	ColorSurfaceSub = HexColor("#1A1A1D") // Grouped inset background
+	ColorSurfaceAct = HexColor("#2F2F36") // Active control / hover
+	ColorBorder     = HexColor("#34343A") // 1px subtle hairline border
+	ColorBorderSub  = HexColor("#26262B") // Ultra subtle separator
 
-	// Text colors
-	ColorTextLight   = HexColor("#F8FAFC") // Bright text / Headings
-	ColorTextMuted   = HexColor("#64748B") // Secondary text / Labels
-	ColorTextDim     = HexColor("#475569") // Untyped pending text
-	ColorTextCorrect = HexColor("#38BDF8") // Successfully typed rune (Sky 400)
-	ColorTextError   = HexColor("#F43F5E") // Wrong rune (Rose 500)
-	ColorTextWarn    = HexColor("#FBBF24") // Warning / target indicator
+	// macOS Window Traffic Lights
+	ColorTrafficClose    = HexColor("#FF5F56") // Red traffic light
+	ColorTrafficMinimize = HexColor("#FFBD2E") // Yellow traffic light
+	ColorTrafficZoom     = HexColor("#27C93F") // Green traffic light
+	ColorTrafficBorder   = HexColor("#000000") // Border ring around lights
 
-	// Accents
-	ColorCaret       = HexColor("#60A5FA") // Glowing caret cursor (Blue 400)
-	ColorAccent      = HexColor("#38BDF8") // Sky accent
-	ColorAccentGreen = HexColor("#34D399") // Emerald progress / completed
-	ColorHighlight   = HexColor("#22D3EE") // High score / Flash
+	// macOS Typography Hierarchy
+	ColorTextLight   = HexColor("#FFFFFF") // Primary text (pure crisp white)
+	ColorTextMuted   = HexColor("#8E8E93") // SF Gray secondary label
+	ColorTextDim     = HexColor("#48484A") // Untyped pending text / tertiary
+	ColorTextCorrect = HexColor("#30D158") // Successfully typed rune (Apple System Green)
+	ColorTextError   = HexColor("#FF453A") // Wrong rune (Apple System Red)
+	ColorTextWarn    = HexColor("#FF9F0A") // Warning / target indicator (Apple System Orange)
 
-	// Keyboard keys
-	ColorKeyBg        = HexColor("#1E293B")
-	ColorKeyBorder    = HexColor("#334155")
-	ColorKeyText      = HexColor("#94A3B8")
-	ColorKeyFocus     = HexColor("#38BDF8") // Key for next required character
-	ColorKeyPressed   = HexColor("#60A5FA") // Active pressed key
+	// Apple System Accents
+	ColorCaret       = HexColor("#0A84FF") // Apple System Blue Caret
+	ColorAccent      = HexColor("#0A84FF") // Apple System Blue
+	ColorAccentGreen = HexColor("#30D158") // Apple System Green
+	ColorHighlight   = HexColor("#64D2FF") // Apple Cyan
 
-	// Finger Zone indicators (Left pinky -> Thumbs -> Right pinky)
+	// Apple Magic Keyboard styling
+	ColorKeyBg      = HexColor("#242428") // Magic Keyboard keycap surface
+	ColorKeyBorder  = HexColor("#333338") // Keycap perimeter hairline
+	ColorKeyText    = HexColor("#E5E5EA") // SF Mono key symbol
+	ColorKeyFocus   = HexColor("#0A84FF") // Active target key highlight (Apple Blue)
+	ColorKeyPressed = HexColor("#3A3A42") // Pressed keycap state
+
+	// Finger Zone indicators (Apple Pastel System Colors)
 	FingerZoneColors = []color.RGBA{
-		HexColor("#F43F5E"), // Zone 0: Left Pinky (Rose)
-		HexColor("#FB923C"), // Zone 1: Left Ring (Orange)
-		HexColor("#FACC15"), // Zone 2: Left Middle (Yellow)
-		HexColor("#4ADE80"), // Zone 3: Left Index (Green)
-		HexColor("#94A3B8"), // Zone 4: Thumbs (Slate)
-		HexColor("#2DD4BF"), // Zone 5: Right Index (Teal)
-		HexColor("#38BDF8"), // Zone 6: Right Middle (Sky)
-		HexColor("#818CF8"), // Zone 7: Right Ring (Indigo)
-		HexColor("#C084FC"), // Zone 8: Right Pinky (Purple)
+		HexColor("#FF375F"), // Zone 0: Left Pinky (Apple System Pink)
+		HexColor("#FF9F0A"), // Zone 1: Left Ring (Apple System Orange)
+		HexColor("#FFD60A"), // Zone 2: Left Middle (Apple System Yellow)
+		HexColor("#30D158"), // Zone 3: Left Index (Apple System Green)
+		HexColor("#8E8E93"), // Zone 4: Thumbs (Apple System Gray)
+		HexColor("#40C8E0"), // Zone 5: Right Index (Apple System Cyan)
+		HexColor("#0A84FF"), // Zone 6: Right Middle (Apple System Blue)
+		HexColor("#5E5CE6"), // Zone 7: Right Ring (Apple System Indigo)
+		HexColor("#BF5AF2"), // Zone 8: Right Pinky (Apple System Purple)
+	}
+
+	FingerZoneNames = []string{
+		"Left Pinky",
+		"Left Ring",
+		"Left Middle",
+		"Left Index",
+		"Thumbs (Space)",
+		"Right Index",
+		"Right Middle",
+		"Right Ring",
+		"Right Pinky",
 	}
 )

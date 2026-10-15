@@ -12,8 +12,8 @@ import (
 )
 
 const (
-	ScreenWidth  = 1280
-	ScreenHeight = 800
+	BaseScreenWidth  = 1280
+	BaseScreenHeight = 800
 )
 
 type Game struct {
@@ -54,7 +54,12 @@ func (g *Game) Update() error {
 	}
 
 	// 2. Global Hotkeys
-	// Language toggle: F2 or Tab (when not in completed modal)
+	// Statistics toggle: F3
+	if inpututil.IsKeyJustPressed(ebiten.KeyF3) {
+		g.state.ToggleStats()
+	}
+
+	// Language toggle: F2
 	if inpututil.IsKeyJustPressed(ebiten.KeyF2) {
 		if g.state.Language == state.LangEN {
 			g.state.SwitchLanguage(state.LangRU)
@@ -63,12 +68,21 @@ func (g *Game) Update() error {
 		}
 	}
 
-	// Restart Hotkeys: Tab or Enter (if results modal is open)
+	// Escape: Close stats modal or reset session
+	if inpututil.IsKeyJustPressed(ebiten.KeyEscape) {
+		if g.state.IsStatsOpen {
+			g.state.ToggleStats()
+		} else {
+			g.state.ResetSession()
+		}
+	}
+
+	// Restart / Tab Hotkeys
 	if g.state.IsCompleted {
 		if inpututil.IsKeyJustPressed(ebiten.KeyTab) || inpututil.IsKeyJustPressed(ebiten.KeyEnter) {
 			g.state.ResetSession()
 		}
-	} else {
+	} else if !g.state.IsStatsOpen {
 		// If Tab pressed during normal typing, toggle language
 		if inpututil.IsKeyJustPressed(ebiten.KeyTab) {
 			if g.state.Language == state.LangEN {
@@ -79,13 +93,8 @@ func (g *Game) Update() error {
 		}
 	}
 
-	// Reset on Escape
-	if inpututil.IsKeyJustPressed(ebiten.KeyEscape) {
-		g.state.ResetSession()
-	}
-
-	// 3. Backspace and Character typing input (only when test is active)
-	if !g.state.IsCompleted {
+	// 3. Backspace and Character typing input (only when test is active and no modal is open)
+	if !g.state.IsCompleted && !g.state.IsStatsOpen {
 		bkDuration := inpututil.KeyPressDuration(ebiten.KeyBackspace)
 		if bkDuration == 1 || (bkDuration >= 20 && bkDuration%3 == 0) {
 			g.state.ProcessBackspace()
@@ -94,7 +103,6 @@ func (g *Game) Update() error {
 
 		g.inputChars = ebiten.AppendInputChars(g.inputChars[:0])
 		for _, r := range g.inputChars {
-			// Filter control runes
 			if r >= 32 || r == '\n' {
 				if r == '\n' {
 					r = ' ' // map Enter in input stream to space
@@ -108,22 +116,28 @@ func (g *Game) Update() error {
 		}
 	}
 
-	// 5. Update physics, animations, and metrics
+	// 4. Update physics, animations, and metrics
 	g.state.UpdateTick(dt)
 
 	return nil
 }
 
 func (g *Game) Draw(screen *ebiten.Image) {
-	g.renderer.Render(screen, g.state, ScreenWidth, ScreenHeight)
+	b := screen.Bounds()
+	g.renderer.Render(screen, g.state, b.Dx(), b.Dy())
 }
 
+// Layout implements HiDPI native Retina resolution.
 func (g *Game) Layout(outsideWidth, outsideHeight int) (screenWidth, screenHeight int) {
-	return ScreenWidth, ScreenHeight
+	scale := ebiten.Monitor().DeviceScaleFactor()
+	if scale <= 0 {
+		scale = 1.0
+	}
+	return int(float64(outsideWidth) * scale), int(float64(outsideHeight) * scale)
 }
 
 func main() {
-	ebiten.SetWindowSize(ScreenWidth, ScreenHeight)
+	ebiten.SetWindowSize(BaseScreenWidth, BaseScreenHeight)
 	ebiten.SetWindowTitle("Blind Typer — Minimalist Touch Typing & Speed Test")
 	ebiten.SetWindowResizingMode(ebiten.WindowResizingModeEnabled)
 	ebiten.SetTPS(ebiten.SyncWithFPS) // Silky smooth 60/120 FPS on ProMotion

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"image/color"
 	"math"
+	"os"
 	"strings"
 	"unicode"
 
@@ -26,99 +27,274 @@ type ClickableRegion struct {
 	Action func()
 }
 
-type UIRenderer struct {
-	FaceSource *text.GoTextFaceSource
+// Precomputed 9-slice GPU textures and vertex indices for 120 FPS rendering
+var (
+	solidRoundedRectTex  *ebiten.Image
+	strokeRoundedRectTex *ebiten.Image
+	nineSliceIndices     []uint16
+)
 
-	// Text faces of various sizes
-	FaceTitle  *text.GoTextFace // 20pt
-	FaceMain   *text.GoTextFace // 24pt (typing text)
-	FaceStats  *text.GoTextFace // 18pt
-	FaceButton *text.GoTextFace // 14pt
-	FaceKey    *text.GoTextFace // 13pt
-	FaceSmall  *text.GoTextFace // 11pt
-	FaceHero   *text.GoTextFace // 36pt (results modal)
+const (
+	nineSliceSize   = 64
+	nineSliceRadius = 16
+)
+
+func initNineSlice() {
+	if solidRoundedRectTex != nil {
+		return
+	}
+
+	// 1. Precompute static indices for 3x3 grid (18 triangles, 54 indices)
+	nineSliceIndices = make([]uint16, 0, 54)
+	for row := uint16(0); row < 3; row++ {
+		for col := uint16(0); col < 3; col++ {
+			tl := row*4 + col
+			tr := row*4 + col + 1
+			bl := (row+1)*4 + col
+			br := (row+1)*4 + col + 1
+			nineSliceIndices = append(nineSliceIndices, tl, tr, bl, tr, br, bl)
+		}
+	}
+
+	// 2. Pre-render solid rounded rect texture (64x64, radius 16)
+	solidRoundedRectTex = ebiten.NewImage(nineSliceSize, nineSliceSize)
+	var pSolid vector.Path
+	pSolid.MoveTo(nineSliceRadius, 0)
+	pSolid.ArcTo(nineSliceSize, 0, nineSliceSize, nineSliceSize, nineSliceRadius)
+	pSolid.ArcTo(nineSliceSize, nineSliceSize, 0, nineSliceSize, nineSliceRadius)
+	pSolid.ArcTo(0, nineSliceSize, 0, 0, nineSliceRadius)
+	pSolid.ArcTo(0, 0, nineSliceSize, 0, nineSliceRadius)
+	pSolid.Close()
+
+	var opSolid vector.DrawPathOptions
+	opSolid.AntiAlias = true
+	opSolid.ColorScale.ScaleWithColor(color.White)
+	vector.FillPath(solidRoundedRectTex, &pSolid, &vector.FillOptions{}, &opSolid)
+
+	// 3. Pre-render stroked rounded rect texture (64x64, radius 16, stroke 2)
+	strokeRoundedRectTex = ebiten.NewImage(nineSliceSize, nineSliceSize)
+	var pStroke vector.Path
+	pStroke.MoveTo(nineSliceRadius, 0)
+	pStroke.ArcTo(nineSliceSize, 0, nineSliceSize, nineSliceSize, nineSliceRadius)
+	pStroke.ArcTo(nineSliceSize, nineSliceSize, 0, nineSliceSize, nineSliceRadius)
+	pStroke.ArcTo(0, nineSliceSize, 0, 0, nineSliceRadius)
+	pStroke.ArcTo(0, 0, nineSliceSize, 0, nineSliceRadius)
+	pStroke.Close()
+
+	var opStroke vector.DrawPathOptions
+	opStroke.AntiAlias = true
+	opStroke.ColorScale.ScaleWithColor(color.White)
+	vector.StrokePath(strokeRoundedRectTex, &pStroke, &vector.StrokeOptions{Width: 2}, &opStroke)
+}
+
+// loadAppleOrFallbackFonts loads Apple native San Francisco fonts or falls back to GoMono.
+func loadAppleOrFallbackFonts() (*text.GoTextFaceSource, *text.GoTextFaceSource, error) {
+	var srcUI *text.GoTextFaceSource
+	for _, path := range []string{"/System/Library/Fonts/SFNS.ttf", "/System/Library/Fonts/SFCompact.ttf", "/System/Library/Fonts/HelveticaNeue.ttc"} {
+		if data, err := os.ReadFile(path); err == nil {
+			if s, err := text.NewGoTextFaceSource(bytes.NewReader(data)); err == nil {
+				srcUI = s
+				break
+			}
+		}
+	}
+
+	var srcMono *text.GoTextFaceSource
+	for _, path := range []string{"/System/Library/Fonts/SFNSMono.ttf", "/System/Library/Fonts/Menlo.ttc"} {
+		if data, err := os.ReadFile(path); err == nil {
+			if s, err := text.NewGoTextFaceSource(bytes.NewReader(data)); err == nil {
+				srcMono = s
+				break
+			}
+		}
+	}
+
+	if srcUI == nil || srcMono == nil {
+		fallback, err := text.NewGoTextFaceSource(bytes.NewReader(gomono.TTF))
+		if err != nil {
+			return nil, nil, err
+		}
+		if srcUI == nil {
+			srcUI = fallback
+		}
+		if srcMono == nil {
+			srcMono = fallback
+		}
+	}
+
+	return srcUI, srcMono, nil
+}
+
+type UIRenderer struct {
+	FaceSourceUI   *text.GoTextFaceSource
+	FaceSourceMono *text.GoTextFaceSource
+	Scale          float32
+
+	// Dynamic text faces scaled for Retina / HiDPI
+	FaceTitle  *text.GoTextFace // ~18pt base (UI - San Francisco)
+	FaceMain   *text.GoTextFace // ~24pt base (Typing text - SF Mono)
+	FaceStats  *text.GoTextFace // ~17pt base (UI - San Francisco)
+	FaceButton *text.GoTextFace // ~13pt base (UI - San Francisco)
+	FaceKey    *text.GoTextFace // ~13pt base (Keys - SF Mono)
+	FaceSmall  *text.GoTextFace // ~11pt base (UI - San Francisco)
+	FaceHero   *text.GoTextFace // ~38pt base (Results modal)
+
+	// Virtual Keyboard offscreen GPU cache for 120 FPS
+	cachedKeyboard      *ebiten.Image
+	cachedKeyboardLang  string
+	cachedKeyboardScale float32
+	cachedKeyboardW     float32
 
 	// Clickable UI regions
 	Clickables []ClickableRegion
 }
 
 func NewUIRenderer() (*UIRenderer, error) {
-	src, err := text.NewGoTextFaceSource(bytes.NewReader(gomono.TTF))
+	srcUI, srcMono, err := loadAppleOrFallbackFonts()
 	if err != nil {
-		return nil, fmt.Errorf("failed to load gomono font: %w", err)
+		return nil, fmt.Errorf("failed to load fonts: %w", err)
 	}
 
-	return &UIRenderer{
-		FaceSource: src,
-		FaceTitle:  &text.GoTextFace{Source: src, Size: 20},
-		FaceMain:   &text.GoTextFace{Source: src, Size: 24},
-		FaceStats:  &text.GoTextFace{Source: src, Size: 18},
-		FaceButton: &text.GoTextFace{Source: src, Size: 14},
-		FaceKey:    &text.GoTextFace{Source: src, Size: 13},
-		FaceSmall:  &text.GoTextFace{Source: src, Size: 11},
-		FaceHero:   &text.GoTextFace{Source: src, Size: 38},
-		Clickables: make([]ClickableRegion, 0, 32),
-	}, nil
+	ren := &UIRenderer{
+		FaceSourceUI:   srcUI,
+		FaceSourceMono: srcMono,
+		Clickables:     make([]ClickableRegion, 0, 64),
+	}
+	ren.SetScale(1.0)
+	return ren, nil
 }
 
-// DrawRoundedRect renders a filled anti-aliased rounded rectangle.
-func DrawRoundedRect(dst *ebiten.Image, x, y, w, h, r float32, clr color.Color) {
+// SetScale updates the rendering scale factor for HiDPI/Retina crispness.
+func (r *UIRenderer) SetScale(scale float32) {
+	if scale <= 0 {
+		scale = 1.0
+	}
+	if r.Scale == scale && r.FaceTitle != nil {
+		return
+	}
+	r.Scale = scale
+	uiSrc := r.FaceSourceUI
+	monoSrc := r.FaceSourceMono
+
+	r.FaceTitle = &text.GoTextFace{Source: uiSrc, Size: 18 * float64(scale)}
+	r.FaceMain = &text.GoTextFace{Source: monoSrc, Size: 24 * float64(scale)}
+	r.FaceStats = &text.GoTextFace{Source: uiSrc, Size: 17 * float64(scale)}
+	r.FaceButton = &text.GoTextFace{Source: uiSrc, Size: 13 * float64(scale)}
+	r.FaceKey = &text.GoTextFace{Source: monoSrc, Size: 13 * float64(scale)}
+	r.FaceSmall = &text.GoTextFace{Source: uiSrc, Size: 11 * float64(scale)}
+	r.FaceHero = &text.GoTextFace{Source: uiSrc, Size: 38 * float64(scale)}
+
+	// Invalidate keyboard cache when scale changes
+	r.cachedKeyboard = nil
+}
+
+// S scales a base coordinate or size by the current Retina scale factor.
+func (r *UIRenderer) S(val float32) float32 {
+	return val * r.Scale
+}
+
+// DrawRoundedRect renders a filled anti-aliased rounded rectangle with zero CPU bezier tessellation.
+func DrawRoundedRect(dst *ebiten.Image, x, y, w, h, radius float32, clr color.Color) {
 	if w <= 0 || h <= 0 {
 		return
 	}
-	if r <= 0 {
+	if radius <= 0 {
 		vector.DrawFilledRect(dst, x, y, w, h, clr, true)
 		return
 	}
-	if r > w/2 {
-		r = w / 2
+	initNineSlice()
+
+	if radius > w/2 {
+		radius = w / 2
 	}
-	if r > h/2 {
-		r = h / 2
+	if radius > h/2 {
+		radius = h / 2
 	}
 
-	var path vector.Path
-	path.MoveTo(x+r, y)
-	path.ArcTo(x+w, y, x+w, y+h, r)
-	path.ArcTo(x+w, y+h, x, y+h, r)
-	path.ArcTo(x, y+h, x, y, r)
-	path.ArcTo(x, y, x+w, y, r)
-	path.Close()
+	cr, cg, cb, ca := clr.RGBA()
+	rf := float32(cr) / 65535.0
+	gf := float32(cg) / 65535.0
+	bf := float32(cb) / 65535.0
+	af := float32(ca) / 65535.0
 
-	var op vector.DrawPathOptions
+	xs := [4]float32{x, x + radius, x + w - radius, x + w}
+	ys := [4]float32{y, y + radius, y + h - radius, y + h}
+	us := [4]float32{0, nineSliceRadius, nineSliceSize - nineSliceRadius, nineSliceSize}
+	vs := [4]float32{0, nineSliceRadius, nineSliceSize - nineSliceRadius, nineSliceSize}
+
+	var vertices [16]ebiten.Vertex
+	idx := 0
+	for row := 0; row < 4; row++ {
+		for col := 0; col < 4; col++ {
+			vertices[idx] = ebiten.Vertex{
+				DstX:   xs[col],
+				DstY:   ys[row],
+				SrcX:   us[col],
+				SrcY:   vs[row],
+				ColorR: rf,
+				ColorG: gf,
+				ColorB: bf,
+				ColorA: af,
+			}
+			idx++
+		}
+	}
+
+	var op ebiten.DrawTrianglesOptions
 	op.AntiAlias = true
-	op.ColorScale.ScaleWithColor(clr)
-	vector.FillPath(dst, &path, &vector.FillOptions{}, &op)
+	dst.DrawTriangles(vertices[:], nineSliceIndices, solidRoundedRectTex, &op)
 }
 
-// StrokeRoundedRect renders an anti-aliased stroked rounded rectangle.
-func StrokeRoundedRect(dst *ebiten.Image, x, y, w, h, r, strokeWidth float32, clr color.Color) {
+// StrokeRoundedRect renders an anti-aliased stroked rounded rectangle with zero CPU bezier tessellation.
+func StrokeRoundedRect(dst *ebiten.Image, x, y, w, h, radius, strokeWidth float32, clr color.Color) {
 	if w <= 0 || h <= 0 {
 		return
 	}
-	if r <= 0 {
+	if radius <= 0 {
 		vector.StrokeRect(dst, x, y, w, h, strokeWidth, clr, true)
 		return
 	}
-	if r > w/2 {
-		r = w / 2
+	initNineSlice()
+
+	if radius > w/2 {
+		radius = w / 2
 	}
-	if r > h/2 {
-		r = h / 2
+	if radius > h/2 {
+		radius = h / 2
 	}
 
-	var path vector.Path
-	path.MoveTo(x+r, y)
-	path.ArcTo(x+w, y, x+w, y+h, r)
-	path.ArcTo(x+w, y+h, x, y+h, r)
-	path.ArcTo(x, y+h, x, y, r)
-	path.ArcTo(x, y, x+w, y, r)
-	path.Close()
+	cr, cg, cb, ca := clr.RGBA()
+	rf := float32(cr) / 65535.0
+	gf := float32(cg) / 65535.0
+	bf := float32(cb) / 65535.0
+	af := float32(ca) / 65535.0
 
-	var op vector.DrawPathOptions
+	xs := [4]float32{x, x + radius, x + w - radius, x + w}
+	ys := [4]float32{y, y + radius, y + h - radius, y + h}
+	us := [4]float32{0, nineSliceRadius, nineSliceSize - nineSliceRadius, nineSliceSize}
+	vs := [4]float32{0, nineSliceRadius, nineSliceSize - nineSliceRadius, nineSliceSize}
+
+	var vertices [16]ebiten.Vertex
+	idx := 0
+	for row := 0; row < 4; row++ {
+		for col := 0; col < 4; col++ {
+			vertices[idx] = ebiten.Vertex{
+				DstX:   xs[col],
+				DstY:   ys[row],
+				SrcX:   us[col],
+				SrcY:   vs[row],
+				ColorR: rf,
+				ColorG: gf,
+				ColorB: bf,
+				ColorA: af,
+			}
+			idx++
+		}
+	}
+
+	var op ebiten.DrawTrianglesOptions
 	op.AntiAlias = true
-	op.ColorScale.ScaleWithColor(clr)
-	vector.StrokePath(dst, &path, &vector.StrokeOptions{Width: strokeWidth}, &op)
+	dst.DrawTriangles(vertices[:], nineSliceIndices, strokeRoundedRectTex, &op)
 }
 
 // DrawText helper with color and coordinates.
@@ -172,33 +348,42 @@ func (r *UIRenderer) Render(screen *ebiten.Image, s *state.AppState, screenW, sc
 	wF := float32(screenW)
 	hF := float32(screenH)
 
-	// 1. Background
+	// Automatically calculate scale factor (e.g. 2.0 on 2560x1600 Retina)
+	targetScale := wF / 1280.0
+	if targetScale < 1.0 {
+		targetScale = 1.0
+	}
+	r.SetScale(targetScale)
+
+	// 1. Background (macOS native dark slate)
 	vector.DrawFilledRect(screen, 0, 0, wF, hF, ColorBg, false)
 
-	// 2. Top Bar
+	// 2. Top Bar with macOS Window Controls
 	r.renderTopBar(screen, s, wF)
 
-	// 3. Trainer Progress Bars (if Trainer mode)
-	textTopY := float32(140)
+	// 3. Trainer Progress Bars or Test SubMode Bar
+	textTopY := r.S(148)
 	if s.Mode == state.ModeTrainer {
-		r.renderTrainerProgress(screen, s, wF, 88)
-		textTopY = float32(148)
+		r.renderTrainerProgress(screen, s, wF, r.S(88))
 	} else {
-		r.renderTestSubModeBar(screen, s, wF, 88)
-		textTopY = float32(148)
+		r.renderTestSubModeBar(screen, s, wF, r.S(88))
 	}
 
-	// 4. Central Text Display with LERP Caret
-	textHeight := float32(190)
+	// 4. Central Text Display with LERP Caret (no shake)
+	textHeight := r.S(185)
 	r.renderTextArea(screen, s, wF, textTopY, textHeight)
 
-	// 5. Virtual Keyboard
-	kbTopY := textTopY + textHeight + 22
+	// 5. Virtual Keyboard & Hand/Finger Guidance
+	kbTopY := textTopY + textHeight + r.S(20)
 	r.renderVirtualKeyboard(screen, s, wF, kbTopY)
 
-	// 6. Overlays: Results Modal or Unlock Banner
+	// 6. Overlays
 	if s.IsCompleted {
 		r.renderResultsModal(screen, s, wF, hF)
+	}
+
+	if s.IsStatsOpen {
+		r.renderStatsModal(screen, s, wF, hF)
 	}
 
 	if s.UnlockBannerTimer > 0 {
@@ -206,326 +391,335 @@ func (r *UIRenderer) Render(screen *ebiten.Image, s *state.AppState, screenW, sc
 	}
 }
 
-// renderTopBar renders header, mode/language pills, and live stats.
+// renderTopBar renders macOS traffic lights, header title, segmented controls, and live metrics.
 func (r *UIRenderer) renderTopBar(dst *ebiten.Image, s *state.AppState, screenW float32) {
-	barY := float32(18)
-	barH := float32(48)
+	barY := r.S(18)
 
-	// App Title / Logo
-	DrawRoundedRect(dst, 32, barY+6, 10, 24, 3, ColorAccent)
-	DrawText(dst, "BLIND TYPER", r.FaceTitle, 50, barY+8, ColorTextLight)
+	// 1. macOS Window Traffic Lights (🔴 🟡 🟢)
+	tlRadius := r.S(6)
+	tlY := barY + r.S(15)
 
-	// Mode Switcher Pills: [ TRAINER ] | [ SPEED TEST ]
-	modeX := float32(230)
-	modeW := float32(240)
-	DrawRoundedRect(dst, modeX, barY+4, modeW, 36, 18, ColorSurface)
-	StrokeRoundedRect(dst, modeX, barY+4, modeW, 36, 18, 1, ColorBorder)
+	// Red: Close
+	redX := r.S(24)
+	DrawRoundedRect(dst, redX, tlY, r.S(12), r.S(12), tlRadius, ColorTrafficClose)
+	StrokeRoundedRect(dst, redX, tlY, r.S(12), r.S(12), tlRadius, 0.5, ColorBorder)
+	r.RegisterClickable("traffic_close", redX, tlY, r.S(12), r.S(12), func() {
+		os.Exit(0)
+	})
 
-	// Trainer Pill
+	// Yellow: Minimize
+	yellowX := redX + r.S(18)
+	DrawRoundedRect(dst, yellowX, tlY, r.S(12), r.S(12), tlRadius, ColorTrafficMinimize)
+	StrokeRoundedRect(dst, yellowX, tlY, r.S(12), r.S(12), tlRadius, 0.5, ColorBorder)
+	r.RegisterClickable("traffic_min", yellowX, tlY, r.S(12), r.S(12), func() {
+		ebiten.MinimizeWindow()
+	})
+
+	// Green: Fullscreen Zoom
+	greenX := yellowX + r.S(18)
+	DrawRoundedRect(dst, greenX, tlY, r.S(12), r.S(12), tlRadius, ColorTrafficZoom)
+	StrokeRoundedRect(dst, greenX, tlY, r.S(12), r.S(12), tlRadius, 0.5, ColorBorder)
+	r.RegisterClickable("traffic_zoom", greenX, tlY, r.S(12), r.S(12), func() {
+		ebiten.SetFullscreen(!ebiten.IsFullscreen())
+	})
+
+	// App Title (Apple San Francisco)
+	titleX := greenX + r.S(24)
+	DrawText(dst, "Blind Typer", r.FaceTitle, titleX, barY+r.S(9), ColorTextLight)
+
+	// 2. Mode Switcher (macOS Segmented Control style)
+	modeX := r.S(210)
+	modeW := r.S(224)
+	DrawRoundedRect(dst, modeX, barY+r.S(4), modeW, r.S(36), r.S(8), ColorSurfaceSub)
+	StrokeRoundedRect(dst, modeX, barY+r.S(4), modeW, r.S(36), r.S(8), 1, ColorBorderSub)
+
 	isTrainer := (s.Mode == state.ModeTrainer)
-	trainerBg := ColorSurface
+	trainerBg := color.RGBA{0, 0, 0, 0}
 	trainerTxt := ColorTextMuted
 	if isTrainer {
 		trainerBg = ColorSurfaceAct
-		trainerTxt = ColorAccent
+		trainerTxt = ColorTextLight
 	}
-	DrawRoundedRect(dst, modeX+2, barY+6, 116, 32, 16, trainerBg)
-	DrawText(dst, "Trainer", r.FaceButton, modeX+30, barY+13, trainerTxt)
-	r.RegisterClickable("btn_mode_trainer", modeX+2, barY+6, 116, 32, func() {
+	DrawRoundedRect(dst, modeX+r.S(3), barY+r.S(7), r.S(106), r.S(30), r.S(6), trainerBg)
+	DrawText(dst, "Trainer", r.FaceButton, modeX+r.S(30), barY+r.S(14), trainerTxt)
+	r.RegisterClickable("btn_mode_trainer", modeX+r.S(3), barY+r.S(7), r.S(106), r.S(30), func() {
 		s.SwitchMode(state.ModeTrainer)
 	})
 
-	// Speed Test Pill
 	isTest := (s.Mode == state.ModeTest)
-	testBg := ColorSurface
+	testBg := color.RGBA{0, 0, 0, 0}
 	testTxt := ColorTextMuted
 	if isTest {
 		testBg = ColorSurfaceAct
-		testTxt = ColorAccent
+		testTxt = ColorTextLight
 	}
-	DrawRoundedRect(dst, modeX+122, barY+6, 116, 32, 16, testBg)
-	DrawText(dst, "Speed Test", r.FaceButton, modeX+136, barY+13, testTxt)
-	r.RegisterClickable("btn_mode_test", modeX+122, barY+6, 116, 32, func() {
+	DrawRoundedRect(dst, modeX+r.S(115), barY+r.S(7), r.S(106), r.S(30), r.S(6), testBg)
+	DrawText(dst, "Speed Test", r.FaceButton, modeX+r.S(126), barY+r.S(14), testTxt)
+	r.RegisterClickable("btn_mode_test", modeX+r.S(115), barY+r.S(7), r.S(106), r.S(30), func() {
 		s.SwitchMode(state.ModeTest)
 	})
 
-	// Language Switcher: [ EN ] | [ RU ] (Hotkey: Tab or F2)
-	langX := modeX + modeW + 24
-	langW := float32(150)
-	DrawRoundedRect(dst, langX, barY+4, langW, 36, 18, ColorSurface)
-	StrokeRoundedRect(dst, langX, barY+4, langW, 36, 18, 1, ColorBorder)
+	// 3. Language Switcher (EN | RU)
+	langX := modeX + modeW + r.S(14)
+	langW := r.S(120)
+	DrawRoundedRect(dst, langX, barY+r.S(4), langW, r.S(36), r.S(8), ColorSurfaceSub)
+	StrokeRoundedRect(dst, langX, barY+r.S(4), langW, r.S(36), r.S(8), 1, ColorBorderSub)
 
 	isEN := (s.Language == state.LangEN)
-	enBg := ColorSurface
+	enBg := color.RGBA{0, 0, 0, 0}
 	enTxt := ColorTextMuted
 	if isEN {
 		enBg = ColorSurfaceAct
-		enTxt = ColorAccent
+		enTxt = ColorTextLight
 	}
-	DrawRoundedRect(dst, langX+2, barY+6, 71, 32, 16, enBg)
-	DrawText(dst, "EN", r.FaceButton, langX+27, barY+13, enTxt)
-	r.RegisterClickable("btn_lang_en", langX+2, barY+6, 71, 32, func() {
+	DrawRoundedRect(dst, langX+r.S(3), barY+r.S(7), r.S(54), r.S(30), r.S(6), enBg)
+	DrawText(dst, "EN", r.FaceButton, langX+r.S(20), barY+r.S(14), enTxt)
+	r.RegisterClickable("btn_lang_en", langX+r.S(3), barY+r.S(7), r.S(54), r.S(30), func() {
 		s.SwitchLanguage(state.LangEN)
 	})
 
-	ruBg := ColorSurface
+	ruBg := color.RGBA{0, 0, 0, 0}
 	ruTxt := ColorTextMuted
 	if !isEN {
 		ruBg = ColorSurfaceAct
-		ruTxt = ColorAccent
+		ruTxt = ColorTextLight
 	}
-	DrawRoundedRect(dst, langX+77, barY+6, 71, 32, 16, ruBg)
-	DrawText(dst, "RU", r.FaceButton, langX+102, barY+13, ruTxt)
-	r.RegisterClickable("btn_lang_ru", langX+77, barY+6, 71, 32, func() {
+	DrawRoundedRect(dst, langX+r.S(63), barY+r.S(7), r.S(54), r.S(30), r.S(6), ruBg)
+	DrawText(dst, "RU", r.FaceButton, langX+r.S(80), barY+r.S(14), ruTxt)
+	r.RegisterClickable("btn_lang_ru", langX+r.S(63), barY+r.S(7), r.S(54), r.S(30), func() {
 		s.SwitchLanguage(state.LangRU)
 	})
 
-	// Live Stats Badge on Right
-	statsX := screenW - 320
-	DrawRoundedRect(dst, statsX, barY+4, 288, 36, 18, ColorSurfaceSub)
-	StrokeRoundedRect(dst, statsX, barY+4, 288, 36, 18, 1, ColorBorderSub)
+	// 4. Statistics Button [ Stats (F3) ]
+	statsBtnX := langX + langW + r.S(14)
+	statsBtnW := r.S(110)
+	statsBtnBg := ColorSurfaceSub
+	statsBtnTxt := ColorTextMuted
+	if s.IsStatsOpen {
+		statsBtnBg = ColorSurfaceAct
+		statsBtnTxt = ColorAccent
+	}
+	DrawRoundedRect(dst, statsBtnX, barY+r.S(4), statsBtnW, r.S(36), r.S(8), statsBtnBg)
+	StrokeRoundedRect(dst, statsBtnX, barY+r.S(4), statsBtnW, r.S(36), r.S(8), 1, ColorBorderSub)
+	DrawText(dst, "Stats (F3)", r.FaceButton, statsBtnX+r.S(20), barY+r.S(14), statsBtnTxt)
+	r.RegisterClickable("btn_open_stats", statsBtnX, barY+r.S(4), statsBtnW, r.S(36), func() {
+		s.ToggleStats()
+	})
 
-	wpmText := fmt.Sprintf("WPM: %.1f", s.LiveWPM)
-	accText := fmt.Sprintf("ACC: %.0f%%", s.LiveAccuracy)
-	DrawText(dst, wpmText, r.FaceButton, statsX+18, barY+13, ColorAccent)
-	DrawText(dst, accText, r.FaceButton, statsX+120, barY+13, ColorTextLight)
+	// 5. Live Metrics Pill on Right
+	statsX := screenW - r.S(300)
+	DrawRoundedRect(dst, statsX, barY+r.S(4), r.S(276), r.S(36), r.S(8), ColorSurfaceSub)
+	StrokeRoundedRect(dst, statsX, barY+r.S(4), r.S(276), r.S(36), r.S(8), 1, ColorBorderSub)
 
-	// Reset button / hint
-	restartX := statsX + 220
-	DrawRoundedRect(dst, restartX, barY+8, 56, 28, 14, ColorSurfaceAct)
-	DrawText(dst, "Reset", r.FaceSmall, restartX+11, barY+16, ColorTextMuted)
-	r.RegisterClickable("btn_reset", restartX, barY+8, 56, 28, func() {
+	wpmText := fmt.Sprintf("%.1f WPM", s.LiveWPM)
+	accText := fmt.Sprintf("%.0f%% ACC", s.LiveAccuracy)
+	DrawText(dst, wpmText, r.FaceButton, statsX+r.S(16), barY+r.S(14), ColorAccent)
+	DrawText(dst, accText, r.FaceButton, statsX+r.S(116), barY+r.S(14), ColorTextLight)
+
+	// Reset button
+	restartX := statsX + r.S(210)
+	DrawRoundedRect(dst, restartX, barY+r.S(7), r.S(58), r.S(30), r.S(6), ColorSurfaceAct)
+	DrawText(dst, "Reset", r.FaceSmall, restartX+r.S(12), barY+r.S(15), ColorTextMuted)
+	r.RegisterClickable("btn_reset", restartX, barY+r.S(7), r.S(58), r.S(30), func() {
 		s.ResetSession()
 	})
-	_ = barH
 }
 
-// renderTrainerProgress renders Keybr-like letter mastery progress row and Target WPM controls.
+// renderTrainerProgress renders modern segmented progress cards for touch-typing trainer.
 func (r *UIRenderer) renderTrainerProgress(dst *ebiten.Image, s *state.AppState, screenW, topY float32) {
-	// Container bar
-	barW := screenW - 64
-	DrawRoundedRect(dst, 32, topY, barW, 44, 8, ColorSurfaceSub)
-	StrokeRoundedRect(dst, 32, topY, barW, 44, 8, 1, ColorBorderSub)
+	barW := screenW - r.S(64)
+	DrawRoundedRect(dst, r.S(32), topY, barW, r.S(44), r.S(8), ColorSurfaceSub)
+	StrokeRoundedRect(dst, r.S(32), topY, barW, r.S(44), r.S(8), 1, ColorBorderSub)
 
-	// Target WPM Controls: "TARGET: [-] 35 WPM [+]"
-	targetLabelX := float32(48)
-	DrawText(dst, "TARGET:", r.FaceSmall, targetLabelX, topY+15, ColorTextMuted)
+	// Target WPM Controls
+	targetLabelX := r.S(48)
+	DrawText(dst, "TARGET:", r.FaceSmall, targetLabelX, topY+r.S(15), ColorTextMuted)
 
-	btnMinusX := targetLabelX + 60
-	DrawRoundedRect(dst, btnMinusX, topY+8, 26, 28, 6, ColorSurface)
-	StrokeRoundedRect(dst, btnMinusX, topY+8, 26, 28, 6, 1, ColorBorder)
-	DrawText(dst, "-", r.FaceButton, btnMinusX+9, topY+13, ColorTextLight)
-	r.RegisterClickable("btn_target_minus", btnMinusX, topY+8, 26, 28, func() {
+	btnMinusX := targetLabelX + r.S(60)
+	DrawRoundedRect(dst, btnMinusX, topY+r.S(8), r.S(26), r.S(28), r.S(6), ColorSurface)
+	StrokeRoundedRect(dst, btnMinusX, topY+r.S(8), r.S(26), r.S(28), r.S(6), 1, ColorBorder)
+	DrawText(dst, "-", r.FaceButton, btnMinusX+r.S(9), topY+r.S(13), ColorTextLight)
+	r.RegisterClickable("btn_target_minus", btnMinusX, topY+r.S(8), r.S(26), r.S(28), func() {
 		s.AdjustTargetWPM(-5)
 	})
 
 	wpmStr := fmt.Sprintf("%.0f WPM", s.Config.TargetWPM)
-	DrawText(dst, wpmStr, r.FaceButton, btnMinusX+36, topY+13, ColorAccent)
+	DrawText(dst, wpmStr, r.FaceButton, btnMinusX+r.S(36), topY+r.S(13), ColorAccent)
 
-	btnPlusX := btnMinusX + 110
-	DrawRoundedRect(dst, btnPlusX, topY+8, 26, 28, 6, ColorSurface)
-	StrokeRoundedRect(dst, btnPlusX, topY+8, 26, 28, 6, 1, ColorBorder)
-	DrawText(dst, "+", r.FaceButton, btnPlusX+8, topY+13, ColorTextLight)
-	r.RegisterClickable("btn_target_plus", btnPlusX, topY+8, 26, 28, func() {
+	btnPlusX := btnMinusX + r.S(110)
+	DrawRoundedRect(dst, btnPlusX, topY+r.S(8), r.S(26), r.S(28), r.S(6), ColorSurface)
+	StrokeRoundedRect(dst, btnPlusX, topY+r.S(8), r.S(26), r.S(28), r.S(6), 1, ColorBorder)
+	DrawText(dst, "+", r.FaceButton, btnPlusX+r.S(8), topY+r.S(13), ColorTextLight)
+	r.RegisterClickable("btn_target_plus", btnPlusX, topY+r.S(8), r.S(26), r.S(28), func() {
 		s.AdjustTargetWPM(+5)
 	})
 
 	// Vertical separator
-	sepX := btnPlusX + 42
-	vector.StrokeLine(dst, sepX, topY+8, sepX, topY+36, 1, ColorBorder, false)
+	sepX := btnPlusX + r.S(48)
+	vector.StrokeLine(dst, sepX, topY+r.S(10), sepX, topY+r.S(34), 1, ColorBorderSub, false)
 
-	// Letter Mastery Badges
-	badgesStartX := sepX + 16
-	stats := s.Trainer.GetStatsCopy()
+	// Focus Rune Badge
+	focusX := sepX + r.S(24)
+	DrawText(dst, "FOCUS:", r.FaceSmall, focusX, topY+r.S(15), ColorTextMuted)
+	focusRune := string(unicode.ToUpper(s.Trainer.FocusRune))
+	if focusRune != "" && focusRune != "\x00" {
+		DrawRoundedRect(dst, focusX+r.S(54), topY+r.S(8), r.S(28), r.S(28), r.S(6), ColorSurfaceAct)
+		StrokeRoundedRect(dst, focusX+r.S(54), topY+r.S(8), r.S(28), r.S(28), r.S(6), 1, ColorAccent)
+		DrawText(dst, focusRune, r.FaceButton, focusX+r.S(63), topY+r.S(13), ColorAccent)
+	}
 
-	badgeSpacing := float32(44)
-	for i, st := range stats {
-		bx := badgesStartX + float32(i)*badgeSpacing
-		if bx+40 > screenW-48 {
+	// Unlocked Runes Pills
+	unlockedX := focusX + r.S(100)
+	DrawText(dst, "UNLOCKED:", r.FaceSmall, unlockedX, topY+r.S(15), ColorTextMuted)
+
+	unlockedRunes := s.Trainer.UnlockedRunes
+	badgeStartX := unlockedX + r.S(80)
+	for i, rChar := range unlockedRunes {
+		if i > 14 {
 			break
 		}
+		bx := badgeStartX + float32(i)*r.S(40)
+		isFocus := (rChar == s.Trainer.FocusRune)
 
-		// Progress ratio towards target WPM
-		ratio := float32(st.CurrentWPM / s.Config.TargetWPM)
-		if ratio > 1.0 {
-			ratio = 1.0
-		}
-		if ratio < 0.0 {
-			ratio = 0.0
-		}
-
-		// Color based on mastery
-		statusClr := ColorTextDim
-		if len(st.Samples) >= 5 {
-			if st.IsMastered(s.Config.TargetWPM) {
-				statusClr = ColorAccentGreen // Mastered!
-			} else {
-				statusClr = ColorTextWarn // In progress
-			}
-		}
-
-		// Badge background
-		isFocus := (st.Rune == s.Trainer.FocusRune)
-		badgeBg := ColorSurface
+		bg := ColorSurface
+		border := ColorBorder
+		txtColor := ColorTextMuted
 		if isFocus {
-			badgeBg = ColorSurfaceAct
-		}
-		DrawRoundedRect(dst, bx, topY+6, 36, 32, 6, badgeBg)
-		if isFocus {
-			StrokeRoundedRect(dst, bx, topY+6, 36, 32, 6, 1.5, ColorAccent)
-		} else {
-			StrokeRoundedRect(dst, bx, topY+6, 36, 32, 6, 1, ColorBorder)
+			bg = ColorSurfaceAct
+			border = ColorAccent
+			txtColor = ColorAccent
 		}
 
-		// Letter character (uppercase display)
-		charStr := strings.ToUpper(string(st.Rune))
-		DrawText(dst, charStr, r.FaceButton, bx+13, topY+10, ColorTextLight)
-
-		// Mini progress bar under letter
-		barWidth := float32(26)
-		fillWidth := barWidth * ratio
-		DrawRoundedRect(dst, bx+5, topY+30, barWidth, 3, 1.5, ColorBorder)
-		if fillWidth > 1 {
-			DrawRoundedRect(dst, bx+5, topY+30, fillWidth, 3, 1.5, statusClr)
-		}
+		DrawRoundedRect(dst, bx, topY+r.S(8), r.S(34), r.S(28), r.S(6), bg)
+		StrokeRoundedRect(dst, bx, topY+r.S(8), r.S(34), r.S(28), r.S(6), 1, border)
+		charStr := string(unicode.ToUpper(rChar))
+		DrawText(dst, charStr, r.FaceButton, bx+r.S(11), topY+r.S(13), txtColor)
 	}
 }
 
-// renderTestSubModeBar renders Speed Test sub-modes (Time: 15/30/60s, Words: 10/25/50/100).
+// renderTestSubModeBar renders options for Speed Test mode.
 func (r *UIRenderer) renderTestSubModeBar(dst *ebiten.Image, s *state.AppState, screenW, topY float32) {
-	barW := screenW - 64
-	DrawRoundedRect(dst, 32, topY, barW, 44, 8, ColorSurfaceSub)
-	StrokeRoundedRect(dst, 32, topY, barW, 44, 8, 1, ColorBorderSub)
+	barW := screenW - r.S(64)
+	DrawRoundedRect(dst, r.S(32), topY, barW, r.S(44), r.S(8), ColorSurfaceSub)
+	StrokeRoundedRect(dst, r.S(32), topY, barW, r.S(44), r.S(8), 1, ColorBorderSub)
 
-	curX := float32(48)
-	DrawText(dst, "MODE:", r.FaceSmall, curX, topY+15, ColorTextMuted)
-	curX += 54
+	curX := r.S(48)
 
-	// SubMode Time selector
+	// Mode type toggle: TIME vs WORDS
 	isTime := (s.TestSubMode == state.SubModeTime)
-	timeClr := ColorTextMuted
+	timeW := r.S(60)
+	timeBg := ColorSurface
+	timeTxt := ColorTextMuted
 	if isTime {
-		timeClr = ColorAccent
+		timeBg = ColorSurfaceAct
+		timeTxt = ColorAccent
 	}
-	DrawText(dst, "Time:", r.FaceButton, curX, topY+13, timeClr)
-	curX += 52
+	DrawRoundedRect(dst, curX, topY+r.S(7), timeW, r.S(30), r.S(6), timeBg)
+	DrawText(dst, "Time", r.FaceButton, curX+r.S(12), topY+r.S(13), timeTxt)
+	r.RegisterClickable("btn_sub_time", curX, topY+r.S(7), timeW, r.S(30), func() {
+		s.SetTestSubMode(state.SubModeTime)
+	})
 
-	timeOptions := []int{15, 30, 60}
-	for _, t := range timeOptions {
-		isSelected := (isTime && s.TimeLimit == t)
-		bgClr := ColorSurface
-		txtClr := ColorTextMuted
-		if isSelected {
-			bgClr = ColorSurfaceAct
-			txtClr = ColorAccent
-		}
-
-		optW := float32(42)
-		DrawRoundedRect(dst, curX, topY+7, optW, 30, 6, bgClr)
-		if isSelected {
-			StrokeRoundedRect(dst, curX, topY+7, optW, 30, 6, 1, ColorAccent)
-		}
-		label := fmt.Sprintf("%ds", t)
-		DrawText(dst, label, r.FaceSmall, curX+9, topY+15, txtClr)
-
-		optTime := t
-		r.RegisterClickable(fmt.Sprintf("time_%d", t), curX, topY+7, optW, 30, func() {
-			s.TestSubMode = state.SubModeTime
-			s.TimeLimit = optTime
-			s.Config.TestSubMode = string(state.SubModeTime)
-			s.Config.TimeLimit = optTime
-			_ = s.Config.Save()
-			s.ResetSession()
-		})
-		curX += optW + 8
+	curX += timeW + r.S(8)
+	wordW := r.S(72)
+	wordBg := ColorSurface
+	wordTxt := ColorTextMuted
+	if !isTime {
+		wordBg = ColorSurfaceAct
+		wordTxt = ColorAccent
 	}
+	DrawRoundedRect(dst, curX, topY+r.S(7), wordW, r.S(30), r.S(6), wordBg)
+	DrawText(dst, "Words", r.FaceButton, curX+r.S(14), topY+r.S(13), wordTxt)
+	r.RegisterClickable("btn_sub_words", curX, topY+r.S(7), wordW, r.S(30), func() {
+		s.SetTestSubMode(state.SubModeWords)
+	})
 
-	curX += 20
-	vector.StrokeLine(dst, curX, topY+8, curX, topY+36, 1, ColorBorder, false)
-	curX += 24
+	curX += wordW + r.S(24)
+	vector.StrokeLine(dst, curX, topY+r.S(10), curX, topY+r.S(34), 1, ColorBorderSub, false)
+	curX += r.S(24)
 
-	// SubMode Words selector
-	isWords := (s.TestSubMode == state.SubModeWords)
-	wordsClr := ColorTextMuted
-	if isWords {
-		wordsClr = ColorAccent
-	}
-	DrawText(dst, "Words:", r.FaceButton, curX, topY+13, wordsClr)
-	curX += 60
+	if isTime {
+		options := []int{15, 30, 60}
+		for _, opt := range options {
+			optW := r.S(54)
+			isSelected := (s.TimeLimit == opt)
+			bg := ColorSurface
+			txtClr := ColorTextMuted
+			if isSelected {
+				bg = ColorSurfaceAct
+				txtClr = ColorAccent
+			}
+			DrawRoundedRect(dst, curX, topY+r.S(7), optW, r.S(30), r.S(6), bg)
+			if isSelected {
+				StrokeRoundedRect(dst, curX, topY+r.S(7), optW, r.S(30), r.S(6), 1, ColorAccent)
+			}
+			lbl := fmt.Sprintf("%ds", opt)
+			DrawText(dst, lbl, r.FaceButton, curX+r.S(14), topY+r.S(13), txtClr)
 
-	wordOptions := []int{10, 25, 50, 100}
-	for _, w := range wordOptions {
-		isSelected := (isWords && s.WordLimit == w)
-		bgClr := ColorSurface
-		txtClr := ColorTextMuted
-		if isSelected {
-			bgClr = ColorSurfaceAct
-			txtClr = ColorAccent
+			v := opt
+			r.RegisterClickable(fmt.Sprintf("time_%d", v), curX, topY+r.S(7), optW, r.S(30), func() {
+				s.SetTimeLimit(v)
+			})
+			curX += optW + r.S(8)
 		}
 
-		optW := float32(42)
-		DrawRoundedRect(dst, curX, topY+7, optW, 30, 6, bgClr)
-		if isSelected {
-			StrokeRoundedRect(dst, curX, topY+7, optW, 30, 6, 1, ColorAccent)
+		if s.IsStarted && !s.IsCompleted {
+			remaining := float64(s.TimeLimit) - s.ElapsedSec
+			if remaining < 0 {
+				remaining = 0
+			}
+			remStr := fmt.Sprintf("Time: %.1fs", remaining)
+			DrawText(dst, remStr, r.FaceButton, screenW-r.S(180), topY+r.S(13), ColorAccent)
 		}
-		label := fmt.Sprintf("%d", w)
-		offsetLabel := float32(13)
-		if w >= 100 {
-			offsetLabel = 8
-		}
-		DrawText(dst, label, r.FaceSmall, curX+offsetLabel, topY+15, txtClr)
-
-		optWCount := w
-		r.RegisterClickable(fmt.Sprintf("words_%d", w), curX, topY+7, optW, 30, func() {
-			s.TestSubMode = state.SubModeWords
-			s.WordLimit = optWCount
-			s.Config.TestSubMode = string(state.SubModeWords)
-			s.Config.WordLimit = optWCount
-			_ = s.Config.Save()
-			s.ResetSession()
-		})
-		curX += optW + 8
-	}
-
-	// Right side remaining indicator
-	remX := screenW - 200
-	if s.TestSubMode == state.SubModeTime {
-		remSec := float64(s.TimeLimit) - s.ElapsedSec
-		if remSec < 0 {
-			remSec = 0
-		}
-		timeInfo := fmt.Sprintf("Time: %.0fs", remSec)
-		DrawText(dst, timeInfo, r.FaceButton, remX, topY+13, ColorTextWarn)
 	} else {
-		remWords := len(strings.Fields(string(s.TargetRunes[s.CursorIndex:])))
-		wordInfo := fmt.Sprintf("Words: %d left", remWords)
-		DrawText(dst, wordInfo, r.FaceButton, remX, topY+13, ColorTextWarn)
+		options := []int{10, 25, 50, 100}
+		for _, opt := range options {
+			optW := r.S(54)
+			isSelected := (s.WordLimit == opt)
+			bg := ColorSurface
+			txtClr := ColorTextMuted
+			if isSelected {
+				bg = ColorSurfaceAct
+				txtClr = ColorAccent
+			}
+			DrawRoundedRect(dst, curX, topY+r.S(7), optW, r.S(30), r.S(6), bg)
+			if isSelected {
+				StrokeRoundedRect(dst, curX, topY+r.S(7), optW, r.S(30), r.S(6), 1, ColorAccent)
+			}
+			lbl := fmt.Sprintf("%d", opt)
+			DrawText(dst, lbl, r.FaceButton, curX+r.S(18), topY+r.S(13), txtClr)
+
+			v := opt
+			r.RegisterClickable(fmt.Sprintf("word_%d", v), curX, topY+r.S(7), optW, r.S(30), func() {
+				s.SetWordLimit(v)
+			})
+			curX += optW + r.S(8)
+		}
+
+		if s.IsStarted && !s.IsCompleted {
+			wordsDone := s.CursorIndex / 5
+			remStr := fmt.Sprintf("Progress: %d / %d words", wordsDone, s.WordLimit)
+			DrawText(dst, remStr, r.FaceButton, screenW-r.S(240), topY+r.S(13), ColorAccent)
+		}
 	}
 }
 
-// renderTextArea renders scrolling multi-line typing target text with animated LERP Caret and shake.
+// renderTextArea renders scrolling multi-line typing target text with animated LERP Caret and zero shake.
 func (r *UIRenderer) renderTextArea(dst *ebiten.Image, s *state.AppState, screenW, topY, height float32) {
-	boxX := float32(32)
-	boxW := screenW - 64
+	boxW := screenW - r.S(64)
+	boxX := r.S(32)
 
-	// Main card frame
-	DrawRoundedRect(dst, boxX, topY, boxW, height, 12, ColorSurface)
-	StrokeRoundedRect(dst, boxX, topY, boxW, height, 12, 1, ColorBorder)
+	// Elevated text panel
+	DrawRoundedRect(dst, boxX, topY, boxW, height, r.S(10), ColorSurface)
+	StrokeRoundedRect(dst, boxX, topY, boxW, height, r.S(10), 1, ColorBorder)
 
-	// Layout target runes line by line
-	// In gomono at 24pt, each character is exactly 14.4px wide, line height ~38px
 	charW, _ := MeasureText("A", r.FaceMain)
-	lineH := float32(40)
-	startX := boxX + 36
-	startY := topY + 36
+	lineH := r.S(38)
+	// Zero shake - smooth and rock-steady
+	startX := boxX + r.S(36)
+	startY := topY + r.S(36)
+	maxLineWidth := boxW - r.S(72)
 
-	// Apply shake offset to text area when error occurs
-	shakeX := s.ShakeOffsetX
-	startX += shakeX
-
-	maxLineWidth := boxW - 72
-
-	// Break target runes into words to wrap properly
 	type FormattedRune struct {
 		Rune  rune
 		Index int
@@ -538,7 +732,6 @@ func (r *UIRenderer) renderTextArea(dst *ebiten.Image, s *state.AppState, screen
 	curX := startX
 	curY := startY
 
-	// Split TargetRunes into words
 	targetLen := len(s.TargetRunes)
 	wordStart := 0
 
@@ -547,11 +740,9 @@ func (r *UIRenderer) renderTextArea(dst *ebiten.Image, s *state.AppState, screen
 		isSpace := (!isEnd && s.TargetRunes[i] == ' ')
 
 		if isEnd || isSpace {
-			// Measure current word width
 			wordRunes := s.TargetRunes[wordStart:i]
 			wordW := float32(len(wordRunes)) * charW
 
-			// Check wrap
 			if curX+wordW > startX+maxLineWidth && len(curLine) > 0 {
 				lines = append(lines, curLine)
 				curLine = make([]FormattedRune, 0, 60)
@@ -559,19 +750,16 @@ func (r *UIRenderer) renderTextArea(dst *ebiten.Image, s *state.AppState, screen
 				curY += lineH
 			}
 
-			// Add word runes
-			for wIdx, r := range wordRunes {
-				globalIdx := wordStart + wIdx
+			for wIdx, rSym := range wordRunes {
 				curLine = append(curLine, FormattedRune{
-					Rune:  r,
-					Index: globalIdx,
+					Rune:  rSym,
+					Index: wordStart + wIdx,
 					X:     curX,
 					Y:     curY,
 				})
 				curX += charW
 			}
 
-			// Add space if not end
 			if isSpace {
 				curLine = append(curLine, FormattedRune{
 					Rune:  ' ',
@@ -581,7 +769,6 @@ func (r *UIRenderer) renderTextArea(dst *ebiten.Image, s *state.AppState, screen
 				})
 				curX += charW
 			}
-
 			wordStart = i + 1
 		}
 	}
@@ -589,7 +776,6 @@ func (r *UIRenderer) renderTextArea(dst *ebiten.Image, s *state.AppState, screen
 		lines = append(lines, curLine)
 	}
 
-	// Determine active line index where the cursor currently resides
 	activeLineIdx := 0
 	foundCursor := false
 	var targetCaretX, targetCaretY float32
@@ -609,7 +795,6 @@ func (r *UIRenderer) renderTextArea(dst *ebiten.Image, s *state.AppState, screen
 		}
 	}
 
-	// If cursor is at the very end of text
 	if !foundCursor && len(lines) > 0 {
 		lastLine := lines[len(lines)-1]
 		if len(lastLine) > 0 {
@@ -620,49 +805,39 @@ func (r *UIRenderer) renderTextArea(dst *ebiten.Image, s *state.AppState, screen
 		}
 	}
 
-	// Scrolling logic: keep the active line centered (e.g. at line index 1)
 	scrollOffset := float32(0)
 	if activeLineIdx > 1 {
 		scrollOffset = float32(activeLineIdx-1) * lineH
 	}
 	targetCaretY -= scrollOffset
 
-	// Update Caret target in state
 	s.CaretTargetX = targetCaretX
 	s.CaretTargetY = targetCaretY
 
-	// Render visible lines within clipping area
 	for _, l := range lines {
 		for _, fr := range l {
 			renderY := fr.Y - scrollOffset
-			// Only render if within the card vertical bounds
-			if renderY < topY+10 || renderY > topY+height-30 {
+			if renderY < topY+r.S(10) || renderY > topY+height-r.S(30) {
 				continue
 			}
 
-			// Determine rune color
 			var runeClr color.RGBA
 			if fr.Index < s.CursorIndex && fr.Index < len(s.InputRunes) {
-				// Already typed
 				typedRune := s.InputRunes[fr.Index]
 				if typedRune == fr.Rune {
-					runeClr = ColorTextCorrect // Correct: Sky 400
+					runeClr = ColorTextCorrect
 				} else {
-					runeClr = ColorTextError // Error: Rose 500
+					runeClr = ColorTextError
 				}
 			} else if fr.Index == s.CursorIndex {
-				// Current active rune
 				runeClr = ColorTextLight
 			} else {
-				// Pending rune
 				runeClr = ColorTextDim
 			}
 
-			// Draw space as subtle middle dot or underline if error
 			if fr.Rune == ' ' {
 				if fr.Index < s.CursorIndex && fr.Index < len(s.InputRunes) && s.InputRunes[fr.Index] != ' ' {
-					// User mistyped space
-					DrawRoundedRect(dst, fr.X+2, renderY+22, charW-4, 3, 1, ColorTextError)
+					DrawRoundedRect(dst, fr.X+r.S(2), renderY+r.S(22), charW-r.S(4), r.S(3), r.S(1), ColorTextError)
 				}
 			} else {
 				DrawText(dst, string(fr.Rune), r.FaceMain, fr.X, renderY, runeClr)
@@ -670,51 +845,47 @@ func (r *UIRenderer) renderTextArea(dst *ebiten.Image, s *state.AppState, screen
 		}
 	}
 
-	// 5. Render Smooth LERP Caret
+	// Smooth Apple Blue Caret
 	caretX := s.CaretCurrentX
 	caretY := s.CaretCurrentY
-	if caretX > boxX+10 && caretX < boxX+boxW-10 && caretY >= topY+10 && caretY <= topY+height-20 {
-		// Breathing pulse opacity
-		pulse := float32((math.Sin(float64(s.CaretPulse)) + 1.0) * 0.25 + 0.5) // 0.5 to 1.0
+	if caretX > boxX+r.S(10) && caretX < boxX+boxW-r.S(10) && caretY >= topY+r.S(10) && caretY <= topY+height-r.S(20) {
+		pulse := float32((math.Sin(float64(s.CaretPulse)) + 1.0)*0.25 + 0.5)
 		caretAlpha := uint8(pulse * 255)
 		caretColor := RGBAWithAlpha(ColorCaret, caretAlpha)
 
-		// Glowing caret bar
-		caretW := float32(3.5)
-		caretH := float32(28)
-		DrawRoundedRect(dst, caretX, caretY+2, caretW, caretH, 1.75, caretColor)
+		caretW := r.S(3.0)
+		caretH := r.S(26)
+		DrawRoundedRect(dst, caretX, caretY+r.S(2), caretW, caretH, r.S(1.5), caretColor)
 	}
 }
 
-// renderVirtualKeyboard renders modern visual keyboard with finger zone indicators and press animations.
-func (r *UIRenderer) renderVirtualKeyboard(dst *ebiten.Image, s *state.AppState, screenW, topY float32) {
+// buildCachedKeyboard renders the static keyboard background and keys once into an offscreen image.
+func (r *UIRenderer) buildCachedKeyboard(s *state.AppState, screenW float32) {
 	layout := s.CurrentLayout()
 	if layout == nil {
 		return
 	}
 
-	// Total keyboard width is centered on screen
-	kbW := float32(960)
-	if kbW > screenW-48 {
-		kbW = screenW - 48
+	kbW := r.S(960)
+	if kbW > screenW-r.S(48) {
+		kbW = screenW - r.S(48)
 	}
 	kbX := (screenW - kbW) / 2
 
-	// Unit key width (1.0 ratio is 15 standard keys across row 0)
-	unitW := (kbW - (14 * 6)) / 15.0
-	keyH := float32(44)
-	gap := float32(6)
+	unitW := (kbW - (14 * r.S(6))) / 15.0
+	keyH := r.S(42)
+	gap := r.S(6)
 
-	// Identify next expected rune for hint highlight
-	var nextExpectedRune rune
-	if s.CursorIndex < len(s.TargetRunes) {
-		nextExpectedRune = s.TargetRunes[s.CursorIndex]
-	}
+	cacheH := int(r.S(250))
+	cacheW := int(screenW)
+	r.cachedKeyboard = ebiten.NewImage(cacheW, cacheH)
+	r.cachedKeyboardLang = string(s.Language)
+	r.cachedKeyboardScale = r.Scale
+	r.cachedKeyboardW = screenW
 
-	curY := topY
+	curY := float32(0)
 
 	for _, row := range layout.Rows {
-		// Calculate total row width ratio
 		totalRatio := float32(0)
 		for _, k := range row {
 			totalRatio += k.WidthRatio
@@ -729,7 +900,87 @@ func (r *UIRenderer) renderVirtualKeyboard(dst *ebiten.Image, s *state.AppState,
 				w = unitW
 			}
 
-			// Check key animation intensity
+			// Render resting keycap (Apple Magic Keyboard dark style)
+			DrawRoundedRect(r.cachedKeyboard, rowX, curY, w, keyH, r.S(6), ColorKeyBg)
+			StrokeRoundedRect(r.cachedKeyboard, rowX, curY, w, keyH, r.S(6), 1, ColorKeyBorder)
+
+			// Finger zone pastel bar
+			if k.FingerZone >= 0 && k.FingerZone < len(FingerZoneColors) {
+				zoneColor := FingerZoneColors[k.FingerZone]
+				zoneBarW := w - r.S(16)
+				if zoneBarW > 0 {
+					DrawRoundedRect(r.cachedKeyboard, rowX+r.S(8), curY+r.S(3), zoneBarW, r.S(2), r.S(1), zoneColor)
+				}
+			}
+
+			// Key text
+			label := k.Display
+			labelFace := r.FaceKey
+			if k.IsSpecial {
+				labelFace = r.FaceSmall
+			}
+			txtW, txtH := MeasureText(label, labelFace)
+			txtX := rowX + (w-txtW)/2
+			txtY := curY + (keyH-txtH)/2 + r.S(1)
+
+			DrawText(r.cachedKeyboard, label, labelFace, txtX, txtY, ColorKeyText)
+			rowX += w + gap
+		}
+		curY += keyH + gap
+	}
+}
+
+// renderVirtualKeyboard renders GPU-cached keyboard and interactive Hand & Finger Guidance.
+func (r *UIRenderer) renderVirtualKeyboard(dst *ebiten.Image, s *state.AppState, screenW, topY float32) {
+	layout := s.CurrentLayout()
+	if layout == nil {
+		return
+	}
+
+	// 1. Rebuild keyboard cache if needed (only on resize/language switch)
+	if r.cachedKeyboard == nil || r.cachedKeyboardLang != string(s.Language) || r.cachedKeyboardScale != r.Scale || r.cachedKeyboardW != screenW {
+		r.buildCachedKeyboard(s, screenW)
+	}
+
+	// 2. Fast single-blit hardware drawing of 60 keys
+	var op ebiten.DrawImageOptions
+	op.GeoM.Translate(0, float64(topY))
+	dst.DrawImage(r.cachedKeyboard, &op)
+
+	// 3. Highlight only active or next required keys on top
+	kbW := r.S(960)
+	if kbW > screenW-r.S(48) {
+		kbW = screenW - r.S(48)
+	}
+	kbX := (screenW - kbW) / 2
+
+	unitW := (kbW - (14 * r.S(6))) / 15.0
+	keyH := r.S(42)
+	gap := r.S(6)
+
+	var nextExpectedRune rune
+	var nextFingerZone int = -1
+	if s.CursorIndex < len(s.TargetRunes) {
+		nextExpectedRune = s.TargetRunes[s.CursorIndex]
+	}
+
+	curY := topY
+
+	for _, row := range layout.Rows {
+		totalRatio := float32(0)
+		for _, k := range row {
+			totalRatio += k.WidthRatio
+		}
+		gapTotal := float32(len(row)-1) * gap
+		rowW := totalRatio*unitW + gapTotal
+		rowX := kbX + (kbW-rowW)/2
+
+		for _, k := range row {
+			w := k.WidthRatio*unitW + (k.WidthRatio-1.0)*gap
+			if w < unitW {
+				w = unitW
+			}
+
 			lowPrimary := unicode.ToLower(k.Primary)
 			animIntensity := float32(0)
 			if anim, ok := s.ActiveKeys[lowPrimary]; ok {
@@ -746,153 +997,533 @@ func (r *UIRenderer) renderVirtualKeyboard(dst *ebiten.Image, s *state.AppState,
 				}
 			}
 
-			// Check if key is next expected
 			isNextExpected := false
 			if nextExpectedRune != 0 {
 				if unicode.ToLower(nextExpectedRune) == lowPrimary ||
 					(nextExpectedRune == ' ' && k.Primary == ' ') {
 					isNextExpected = true
+					nextFingerZone = k.FingerZone
 				}
 			}
 
-			// Key Colors & Animation Offset
-			keyBg := ColorKeyBg
-			keyBorder := ColorKeyBorder
-			keyTextClr := ColorKeyText
+			// Only redraw if key is active or next expected!
+			if animIntensity > 0 || isNextExpected {
+				keyBg := ColorKeyBg
+				keyBorder := ColorKeyBorder
+				keyTextClr := ColorKeyText
+				yOffset := float32(0)
 
-			// Depressed key offset on press
-			yOffset := float32(0)
-			if animIntensity > 0 {
-				// Blend color to active pressed color
-				keyBg = InterpolateColor(ColorKeyBg, ColorKeyPressed, animIntensity)
-				keyBorder = InterpolateColor(ColorKeyBorder, ColorAccent, animIntensity)
-				keyTextClr = ColorTextLight
-				yOffset = animIntensity * 2.0 // Key presses down 2px
-			} else if isNextExpected {
-				// Gentle highlight pulse for next key hint
-				keyBorder = ColorKeyFocus
-				keyBg = ColorSurfaceAct
-				keyTextClr = ColorAccent
-			}
-
-			// Draw key rounded box
-			DrawRoundedRect(dst, rowX, curY+yOffset, w, keyH, 7, keyBg)
-			StrokeRoundedRect(dst, rowX, curY+yOffset, w, keyH, 7, 1, keyBorder)
-
-			// Finger zone top indicator bar (a sleek 3px colored accent line at top of key)
-			if k.FingerZone >= 0 && k.FingerZone < len(FingerZoneColors) {
-				zoneColor := FingerZoneColors[k.FingerZone]
-				zoneBarW := w - 16
-				if zoneBarW > 0 {
-					DrawRoundedRect(dst, rowX+8, curY+yOffset+3, zoneBarW, 2.5, 1.25, zoneColor)
+				if animIntensity > 0 {
+					keyBg = InterpolateColor(ColorKeyBg, ColorKeyPressed, animIntensity)
+					keyBorder = InterpolateColor(ColorKeyBorder, ColorAccent, animIntensity)
+					keyTextClr = ColorTextLight
+					yOffset = animIntensity * r.S(1.5)
+				} else if isNextExpected {
+					keyBorder = ColorKeyFocus
+					keyBg = RGBAWithAlpha(ColorKeyFocus, 45)
+					keyTextClr = ColorAccent
 				}
-			}
 
-			// Draw Key Label
-			label := k.Display
-			labelFace := r.FaceKey
-			if k.IsSpecial {
-				labelFace = r.FaceSmall
-			}
-			txtW, txtH := MeasureText(label, labelFace)
-			txtX := rowX + (w-txtW)/2
-			txtY := curY + yOffset + (keyH-txtH)/2 + 2
+				DrawRoundedRect(dst, rowX, curY+yOffset, w, keyH, r.S(6), keyBg)
+				StrokeRoundedRect(dst, rowX, curY+yOffset, w, keyH, r.S(6), 1.5, keyBorder)
 
-			DrawText(dst, label, labelFace, txtX, txtY, keyTextClr)
+				label := k.Display
+				labelFace := r.FaceKey
+				if k.IsSpecial {
+					labelFace = r.FaceSmall
+				}
+				txtW, txtH := MeasureText(label, labelFace)
+				txtX := rowX + (w-txtW)/2
+				txtY := curY + yOffset + (keyH-txtH)/2 + r.S(1)
+				DrawText(dst, label, labelFace, txtX, txtY, keyTextClr)
+			}
 
 			rowX += w + gap
 		}
 		curY += keyH + gap
 	}
+
+	// 4. Modern macOS Hand & Finger Guidance System (Answers Question #4)
+	r.renderHandFingerGuide(dst, screenW, curY+r.S(10), nextFingerZone, nextExpectedRune)
+}
+
+// renderHandFingerGuide renders a sleek visual indicator for which hand and finger should press the target key.
+func (r *UIRenderer) renderHandFingerGuide(dst *ebiten.Image, screenW, guideY float32, activeZone int, nextRune rune) {
+	guideW := r.S(780)
+	guideH := r.S(38)
+	guideX := (screenW - guideW) / 2
+
+	// Glass container pill
+	DrawRoundedRect(dst, guideX, guideY, guideW, guideH, r.S(8), ColorSurfaceSub)
+	StrokeRoundedRect(dst, guideX, guideY, guideW, guideH, r.S(8), 1, ColorBorderSub)
+
+	type FingerItem struct {
+		Name  string
+		Short string
+		Zone  int
+		Hand  string // "L" or "R"
+	}
+
+	leftFingers := []FingerItem{
+		{"Pinky", "P", 0, "L"},
+		{"Ring", "R", 1, "L"},
+		{"Middle", "M", 2, "L"},
+		{"Index", "I", 3, "L"},
+		{"Thumb", "T", 4, "L"},
+	}
+
+	rightFingers := []FingerItem{
+		{"Thumb", "T", 4, "R"},
+		{"Index", "I", 5, "R"},
+		{"Middle", "M", 6, "R"},
+		{"Ring", "R", 7, "R"},
+		{"Pinky", "P", 8, "R"},
+	}
+
+	// Left Hand Section
+	leftStartX := guideX + r.S(16)
+	DrawText(dst, "LEFT HAND", r.FaceSmall, leftStartX, guideY+r.S(12), ColorTextMuted)
+
+	fPillW := r.S(24)
+	fPillH := r.S(22)
+	curFX := leftStartX + r.S(78)
+
+	for _, f := range leftFingers {
+		isActive := (f.Zone == activeZone)
+		bgClr := ColorSurface
+		txtClr := ColorTextDim
+		if isActive {
+			bgClr = FingerZoneColors[f.Zone]
+			txtClr = ColorBg
+		}
+
+		DrawRoundedRect(dst, curFX, guideY+r.S(8), fPillW, fPillH, r.S(5), bgClr)
+		DrawText(dst, f.Short, r.FaceSmall, curFX+r.S(7), guideY+r.S(12), txtClr)
+		curFX += fPillW + r.S(5)
+	}
+
+	// Center Dynamic Badge (e.g. "Use: Left Index [ F ]")
+	centerBoxX := guideX + r.S(275)
+	centerBoxW := r.S(230)
+	DrawRoundedRect(dst, centerBoxX, guideY+r.S(6), centerBoxW, r.S(26), r.S(6), ColorSurface)
+	StrokeRoundedRect(dst, centerBoxX, guideY+r.S(6), centerBoxW, r.S(26), r.S(6), 1, ColorBorder)
+
+	var instruction string
+	badgeColor := ColorTextMuted
+	if activeZone >= 0 && activeZone < len(FingerZoneNames) {
+		keyName := string(unicode.ToUpper(nextRune))
+		if nextRune == ' ' {
+			keyName = "Space"
+		}
+		instruction = fmt.Sprintf("%s  [%s]", FingerZoneNames[activeZone], keyName)
+		badgeColor = FingerZoneColors[activeZone]
+	} else {
+		instruction = "Ready to Type"
+	}
+	txtW, txtH := MeasureText(instruction, r.FaceSmall)
+	DrawText(dst, instruction, r.FaceSmall, centerBoxX+(centerBoxW-txtW)/2, guideY+r.S(6)+(r.S(26)-txtH)/2, badgeColor)
+
+	// Right Hand Section
+	rightStartX := guideX + guideW - r.S(240)
+	curRX := rightStartX
+
+	for _, f := range rightFingers {
+		isActive := (f.Zone == activeZone)
+		bgClr := ColorSurface
+		txtClr := ColorTextDim
+		if isActive {
+			bgClr = FingerZoneColors[f.Zone]
+			txtClr = ColorBg
+		}
+
+		DrawRoundedRect(dst, curRX, guideY+r.S(8), fPillW, fPillH, r.S(5), bgClr)
+		DrawText(dst, f.Short, r.FaceSmall, curRX+r.S(7), guideY+r.S(12), txtClr)
+		curRX += fPillW + r.S(5)
+	}
+
+	DrawText(dst, "RIGHT HAND", r.FaceSmall, curRX+r.S(6), guideY+r.S(12), ColorTextMuted)
 }
 
 // renderResultsModal renders speed test completion card.
 func (r *UIRenderer) renderResultsModal(dst *ebiten.Image, s *state.AppState, screenW, screenH float32) {
-	// Dark backdrop overlay with 85% opacity
-	vector.DrawFilledRect(dst, 0, 0, screenW, screenH, color.RGBA{15, 23, 42, 220}, false)
+	vector.DrawFilledRect(dst, 0, 0, screenW, screenH, color.RGBA{15, 18, 24, 215}, false)
 
-	modalW := float32(560)
-	modalH := float32(370)
+	modalW := r.S(540)
+	modalH := r.S(360)
 	modalX := (screenW - modalW) / 2
 	modalY := (screenH - modalH) / 2
 
-	// Glassmorphism card frame
-	DrawRoundedRect(dst, modalX, modalY, modalW, modalH, 16, ColorSurface)
-	StrokeRoundedRect(dst, modalX, modalY, modalW, modalH, 16, 1.5, ColorBorder)
+	DrawRoundedRect(dst, modalX, modalY, modalW, modalH, r.S(14), ColorSurface)
+	StrokeRoundedRect(dst, modalX, modalY, modalW, modalH, r.S(14), 1.5, ColorBorder)
 
-	// Header
-	DrawText(dst, "TEST COMPLETE", r.FaceTitle, modalX+40, modalY+36, ColorTextLight)
+	DrawText(dst, "Test Complete", r.FaceTitle, modalX+r.S(40), modalY+r.S(36), ColorTextLight)
 
 	scoreKey := string(s.Mode) + "_" + string(s.Language)
 	bestWPM := s.Config.HighScores[scoreKey]
 	subText := fmt.Sprintf("Language: %s  •  Best: %.1f WPM", strings.ToUpper(string(s.Language)), bestWPM)
-	DrawText(dst, subText, r.FaceSmall, modalX+40, modalY+68, ColorTextMuted)
+	DrawText(dst, subText, r.FaceSmall, modalX+r.S(40), modalY+r.S(68), ColorTextMuted)
 
-	// Main Stat 1: Net WPM (Hero Metric)
-	wpmCardX := modalX + 40
-	wpmCardY := modalY + 104
-	wpmCardW := float32(220)
-	wpmCardH := float32(110)
-	DrawRoundedRect(dst, wpmCardX, wpmCardY, wpmCardW, wpmCardH, 12, ColorSurfaceSub)
-	StrokeRoundedRect(dst, wpmCardX, wpmCardY, wpmCardW, wpmCardH, 12, 1, ColorBorderSub)
+	// Net WPM Card
+	wpmCardX := modalX + r.S(40)
+	wpmCardY := modalY + r.S(104)
+	wpmCardW := r.S(210)
+	wpmCardH := r.S(105)
+	DrawRoundedRect(dst, wpmCardX, wpmCardY, wpmCardW, wpmCardH, r.S(10), ColorSurfaceSub)
+	StrokeRoundedRect(dst, wpmCardX, wpmCardY, wpmCardW, wpmCardH, r.S(10), 1, ColorBorderSub)
 
-	DrawText(dst, "NET SPEED", r.FaceSmall, wpmCardX+20, wpmCardY+18, ColorTextMuted)
+	DrawText(dst, "NET SPEED", r.FaceSmall, wpmCardX+r.S(18), wpmCardY+r.S(16), ColorTextMuted)
 	wpmVal := fmt.Sprintf("%.0f", s.LiveWPM)
-	DrawText(dst, wpmVal, r.FaceHero, wpmCardX+20, wpmCardY+42, ColorAccent)
-	DrawText(dst, "WPM", r.FaceButton, wpmCardX+120, wpmCardY+64, ColorTextMuted)
+	DrawText(dst, wpmVal, r.FaceHero, wpmCardX+r.S(18), wpmCardY+r.S(40), ColorAccent)
+	DrawText(dst, "WPM", r.FaceButton, wpmCardX+r.S(115), wpmCardY+r.S(62), ColorTextMuted)
 
-	// Main Stat 2: Accuracy
-	accCardX := modalX + 280
-	accCardY := modalY + 104
-	accCardW := float32(240)
-	accCardH := float32(110)
-	DrawRoundedRect(dst, accCardX, accCardY, accCardW, accCardH, 12, ColorSurfaceSub)
-	StrokeRoundedRect(dst, accCardX, accCardY, accCardW, accCardH, 12, 1, ColorBorderSub)
+	// Accuracy Card
+	accCardX := modalX + r.S(270)
+	accCardY := modalY + r.S(104)
+	accCardW := r.S(230)
+	accCardH := r.S(105)
+	DrawRoundedRect(dst, accCardX, accCardY, accCardW, accCardH, r.S(10), ColorSurfaceSub)
+	StrokeRoundedRect(dst, accCardX, accCardY, accCardW, accCardH, r.S(10), 1, ColorBorderSub)
 
-	DrawText(dst, "ACCURACY", r.FaceSmall, accCardX+20, accCardY+18, ColorTextMuted)
+	DrawText(dst, "ACCURACY", r.FaceSmall, accCardX+r.S(18), accCardY+r.S(16), ColorTextMuted)
 	accVal := fmt.Sprintf("%.1f%%", s.LiveAccuracy)
 	accColor := ColorAccentGreen
 	if s.LiveAccuracy < 94 {
 		accColor = ColorTextWarn
 	}
-	DrawText(dst, accVal, r.FaceHero, accCardX+20, accCardY+42, accColor)
+	DrawText(dst, accVal, r.FaceHero, accCardX+r.S(18), accCardY+r.S(40), accColor)
 
-	// Secondary Stats row: Raw WPM, Errors, Total Keystrokes
-	statRowY := modalY + 236
-	rawText := fmt.Sprintf("Raw WPM: %.0f", s.LiveRawWPM)
+	// Secondary Stats row
+	statRowY := modalY + r.S(230)
+	rawText := fmt.Sprintf("Raw: %.0f WPM", s.LiveRawWPM)
 	errText := fmt.Sprintf("Mistakes: %d", s.ErrorCount)
-	keysText := fmt.Sprintf("Keystrokes: %d", s.TotalKeystrokes)
+	keysText := fmt.Sprintf("Keys: %d", s.TotalKeystrokes)
 	timeText := fmt.Sprintf("Time: %.1fs", s.ElapsedSec)
 
-	DrawText(dst, rawText, r.FaceSmall, modalX+44, statRowY, ColorTextMuted)
-	DrawText(dst, errText, r.FaceSmall, modalX+170, statRowY, ColorTextError)
-	DrawText(dst, keysText, r.FaceSmall, modalX+290, statRowY, ColorTextMuted)
-	DrawText(dst, timeText, r.FaceSmall, modalX+430, statRowY, ColorTextMuted)
+	DrawText(dst, rawText, r.FaceSmall, modalX+r.S(44), statRowY, ColorTextMuted)
+	DrawText(dst, errText, r.FaceSmall, modalX+r.S(165), statRowY, ColorTextError)
+	DrawText(dst, keysText, r.FaceSmall, modalX+r.S(275), statRowY, ColorTextMuted)
+	DrawText(dst, timeText, r.FaceSmall, modalX+r.S(385), statRowY, ColorTextMuted)
 
-	// Action button: [ RESTART (Tab / Enter) ]
-	btnW := float32(280)
-	btnH := float32(46)
+	// Action button
+	btnW := r.S(260)
+	btnH := r.S(44)
 	btnX := modalX + (modalW-btnW)/2
-	btnY := modalY + 280
+	btnY := modalY + r.S(275)
 
-	DrawRoundedRect(dst, btnX, btnY, btnW, btnH, 23, ColorAccent)
+	DrawRoundedRect(dst, btnX, btnY, btnW, btnH, r.S(22), ColorAccent)
 	restartLabel := "Restart  (Tab / Enter)"
 	lblW, lblH := MeasureText(restartLabel, r.FaceButton)
-	DrawText(dst, restartLabel, r.FaceButton, btnX+(btnW-lblW)/2, btnY+(btnH-lblH)/2, ColorBg)
+	DrawText(dst, restartLabel, r.FaceButton, btnX+(btnW-lblW)/2, btnY+(btnH-lblH)/2, ColorTextLight)
 
 	r.RegisterClickable("btn_modal_restart", btnX, btnY, btnW, btnH, func() {
 		s.ResetSession()
 	})
 }
 
+// renderStatsModal renders comprehensive lifetime statistics and letter mastery dashboard.
+func (r *UIRenderer) renderStatsModal(dst *ebiten.Image, s *state.AppState, screenW, screenH float32) {
+	// Dark backdrop overlay
+	vector.DrawFilledRect(dst, 0, 0, screenW, screenH, color.RGBA{10, 12, 16, 230}, false)
+
+	cardW := r.S(900)
+	cardH := r.S(600)
+	if cardW > screenW-r.S(40) {
+		cardW = screenW - r.S(40)
+	}
+	if cardH > screenH-r.S(40) {
+		cardH = screenH - r.S(40)
+	}
+	cardX := (screenW - cardW) / 2
+	cardY := (screenH - cardH) / 2
+
+	DrawRoundedRect(dst, cardX, cardY, cardW, cardH, r.S(14), ColorSurface)
+	StrokeRoundedRect(dst, cardX, cardY, cardW, cardH, r.S(14), 1.5, ColorBorder)
+
+	// Header
+	DrawText(dst, "Performance Dashboard", r.FaceTitle, cardX+r.S(36), cardY+r.S(26), ColorTextLight)
+	DrawText(dst, "Lifetime records, recent history & letter mastery analysis", r.FaceSmall, cardX+r.S(36), cardY+r.S(52), ColorTextMuted)
+
+	// Close button [ ✕ ]
+	closeX := cardX + cardW - r.S(46)
+	closeY := cardY + r.S(22)
+	DrawRoundedRect(dst, closeX, closeY, r.S(28), r.S(28), r.S(6), ColorSurfaceAct)
+	DrawText(dst, "✕", r.FaceButton, closeX+r.S(8), closeY+r.S(5), ColorTextLight)
+	r.RegisterClickable("btn_close_stats", closeX, closeY, r.S(28), r.S(28), func() {
+		s.ToggleStats()
+	})
+
+	// Tab Switcher: [ Overview & History ] | [ Letter Mastery ]
+	tabY := cardY + r.S(80)
+	tab0W := r.S(180)
+	tab1W := r.S(160)
+
+	tab0Bg := ColorSurfaceSub
+	tab0Txt := ColorTextMuted
+	if s.StatsTab == 0 {
+		tab0Bg = ColorSurfaceAct
+		tab0Txt = ColorTextLight
+	}
+	DrawRoundedRect(dst, cardX+r.S(36), tabY, tab0W, r.S(32), r.S(8), tab0Bg)
+	if s.StatsTab == 0 {
+		StrokeRoundedRect(dst, cardX+r.S(36), tabY, tab0W, r.S(32), r.S(8), 1, ColorAccent)
+	}
+	DrawText(dst, "Overview & History", r.FaceSmall, cardX+r.S(52), tabY+r.S(9), tab0Txt)
+	r.RegisterClickable("btn_tab_overview", cardX+r.S(36), tabY, tab0W, r.S(32), func() {
+		s.SetStatsTab(0)
+	})
+
+	tab1Bg := ColorSurfaceSub
+	tab1Txt := ColorTextMuted
+	if s.StatsTab == 1 {
+		tab1Bg = ColorSurfaceAct
+		tab1Txt = ColorTextLight
+	}
+	tab1X := cardX + r.S(36) + tab0W + r.S(12)
+	DrawRoundedRect(dst, tab1X, tabY, tab1W, r.S(32), r.S(8), tab1Bg)
+	if s.StatsTab == 1 {
+		StrokeRoundedRect(dst, tab1X, tabY, tab1W, r.S(32), r.S(8), 1, ColorAccent)
+	}
+	DrawText(dst, "Letter Mastery", r.FaceSmall, tab1X+r.S(24), tabY+r.S(9), tab1Txt)
+	r.RegisterClickable("btn_tab_letters", tab1X, tabY, tab1W, r.S(32), func() {
+		s.SetStatsTab(1)
+	})
+
+	// Tab 0: Overview & History
+	if s.StatsTab == 0 {
+		metricY := tabY + r.S(44)
+		metricW := (cardW - r.S(72) - r.S(36)) / 4
+		metricH := r.S(82)
+
+		// 1. Peak Speed
+		m1X := cardX + r.S(36)
+		DrawRoundedRect(dst, m1X, metricY, metricW, metricH, r.S(10), ColorSurfaceSub)
+		StrokeRoundedRect(dst, m1X, metricY, metricW, metricH, r.S(10), 1, ColorBorderSub)
+		DrawText(dst, "PEAK SPEED", r.FaceSmall, m1X+r.S(16), metricY+r.S(14), ColorTextMuted)
+		peakStr := fmt.Sprintf("%.1f", s.Config.Stats.BestWPM)
+		DrawText(dst, peakStr, r.FaceStats, m1X+r.S(16), metricY+r.S(36), ColorAccent)
+		DrawText(dst, "WPM", r.FaceSmall, m1X+r.S(75), metricY+r.S(40), ColorTextMuted)
+		DrawText(dst, "All-time record", r.FaceSmall, m1X+r.S(16), metricY+r.S(60), ColorTextDim)
+
+		// 2. Average Speed
+		m2X := m1X + metricW + r.S(12)
+		DrawRoundedRect(dst, m2X, metricY, metricW, metricH, r.S(10), ColorSurfaceSub)
+		StrokeRoundedRect(dst, m2X, metricY, metricW, metricH, r.S(10), 1, ColorBorderSub)
+		DrawText(dst, "AVERAGE SPEED", r.FaceSmall, m2X+r.S(16), metricY+r.S(14), ColorTextMuted)
+		avgStr := fmt.Sprintf("%.1f", s.Config.Stats.AvgWPM)
+		DrawText(dst, avgStr, r.FaceStats, m2X+r.S(16), metricY+r.S(36), ColorTextLight)
+		DrawText(dst, "WPM", r.FaceSmall, m2X+r.S(75), metricY+r.S(40), ColorTextMuted)
+		DrawText(dst, "Lifetime average", r.FaceSmall, m2X+r.S(16), metricY+r.S(60), ColorTextDim)
+
+		// 3. Average Accuracy
+		m3X := m2X + metricW + r.S(12)
+		DrawRoundedRect(dst, m3X, metricY, metricW, metricH, r.S(10), ColorSurfaceSub)
+		StrokeRoundedRect(dst, m3X, metricY, metricW, metricH, r.S(10), 1, ColorBorderSub)
+		DrawText(dst, "ACCURACY", r.FaceSmall, m3X+r.S(16), metricY+r.S(14), ColorTextMuted)
+		accStr := fmt.Sprintf("%.1f%%", s.Config.Stats.AvgAccuracy)
+		accClr := ColorAccentGreen
+		if s.Config.Stats.AvgAccuracy < 94 {
+			accClr = ColorTextWarn
+		}
+		DrawText(dst, accStr, r.FaceStats, m3X+r.S(16), metricY+r.S(36), accClr)
+		DrawText(dst, "Precision rate", r.FaceSmall, m3X+r.S(16), metricY+r.S(60), ColorTextDim)
+
+		// 4. Practice Time
+		m4X := m3X + metricW + r.S(12)
+		DrawRoundedRect(dst, m4X, metricY, metricW, metricH, r.S(10), ColorSurfaceSub)
+		StrokeRoundedRect(dst, m4X, metricY, metricW, metricH, r.S(10), 1, ColorBorderSub)
+		DrawText(dst, "PRACTICE TIME", r.FaceSmall, m4X+r.S(16), metricY+r.S(14), ColorTextMuted)
+		mins := int(s.Config.Stats.TotalTimeSec / 60)
+		timeStr := fmt.Sprintf("%d mins", mins)
+		DrawText(dst, timeStr, r.FaceStats, m4X+r.S(16), metricY+r.S(36), ColorTextLight)
+		infoSub := fmt.Sprintf("%d tests total", s.Config.Stats.TotalSessions)
+		DrawText(dst, infoSub, r.FaceSmall, m4X+r.S(16), metricY+r.S(60), ColorTextDim)
+
+		// Recent Sessions History Table
+		tableTopY := metricY + metricH + r.S(22)
+		DrawText(dst, "RECENT SESSIONS (LAST 30)", r.FaceSmall, cardX+r.S(36), tableTopY, ColorTextMuted)
+
+		tableY := tableTopY + r.S(16)
+		tableW := cardW - r.S(72)
+		tableH := cardH - (tableY - cardY) - r.S(24)
+
+		DrawRoundedRect(dst, cardX+r.S(36), tableY, tableW, tableH, r.S(10), ColorSurfaceSub)
+		StrokeRoundedRect(dst, cardX+r.S(36), tableY, tableW, tableH, r.S(10), 1, ColorBorderSub)
+
+		// Column headers
+		colY := tableY + r.S(12)
+		tX := cardX + r.S(54)
+		DrawText(dst, "DATE", r.FaceSmall, tX, colY, ColorTextDim)
+		DrawText(dst, "MODE", r.FaceSmall, tX+r.S(110), colY, ColorTextDim)
+		DrawText(dst, "LANG", r.FaceSmall, tX+r.S(260), colY, ColorTextDim)
+		DrawText(dst, "SPEED", r.FaceSmall, tX+r.S(350), colY, ColorTextDim)
+		DrawText(dst, "ACCURACY", r.FaceSmall, tX+r.S(470), colY, ColorTextDim)
+		DrawText(dst, "MISTAKES", r.FaceSmall, tX+r.S(590), colY, ColorTextDim)
+		DrawText(dst, "DURATION", r.FaceSmall, tX+r.S(690), colY, ColorTextDim)
+
+		vector.StrokeLine(dst, cardX+r.S(48), tableY+r.S(30), cardX+r.S(36)+tableW-r.S(12), tableY+r.S(30), 1, ColorBorderSub, false)
+
+		sessions := s.Config.Stats.RecentSessions
+		if len(sessions) == 0 {
+			emptyMsg := "No completed tests or exercises yet. Start typing to begin recording your progress!"
+			DrawText(dst, emptyMsg, r.FaceSmall, tX+r.S(60), tableY+r.S(80), ColorTextMuted)
+		} else {
+			rowH := r.S(30)
+			maxRows := int((tableH - r.S(38)) / rowH)
+			for i, rec := range sessions {
+				if i >= maxRows {
+					break
+				}
+				ry := tableY + r.S(36) + float32(i)*rowH
+
+				DrawText(dst, rec.Timestamp, r.FaceSmall, tX, ry+r.S(4), ColorTextMuted)
+
+				modeStr := rec.Mode
+				if rec.SubMode != "" {
+					modeStr = fmt.Sprintf("%s (%s)", rec.Mode, rec.SubMode)
+				}
+				DrawText(dst, modeStr, r.FaceSmall, tX+r.S(110), ry+r.S(4), ColorTextLight)
+				DrawText(dst, rec.Language, r.FaceSmall, tX+r.S(260), ry+r.S(4), ColorAccent)
+
+				wpmStr := fmt.Sprintf("%.1f WPM", rec.WPM)
+				DrawText(dst, wpmStr, r.FaceSmall, tX+r.S(350), ry+r.S(4), ColorAccent)
+
+				accStr := fmt.Sprintf("%.1f%%", rec.Accuracy)
+				accClr := ColorAccentGreen
+				if rec.Accuracy < 94 {
+					accClr = ColorTextWarn
+				}
+				DrawText(dst, accStr, r.FaceSmall, tX+r.S(470), ry+r.S(4), accClr)
+
+				errStr := fmt.Sprintf("%d", rec.Errors)
+				errClr := ColorTextMuted
+				if rec.Errors > 0 {
+					errClr = ColorTextError
+				}
+				DrawText(dst, errStr, r.FaceSmall, tX+r.S(590), ry+r.S(4), errClr)
+
+				durStr := fmt.Sprintf("%.1fs", rec.DurationSec)
+				DrawText(dst, durStr, r.FaceSmall, tX+r.S(690), ry+r.S(4), ColorTextMuted)
+			}
+		}
+	} else {
+		// Tab 1: Letter Mastery Heatmap
+		gridY := tabY + r.S(38)
+		langName := "ENGLISH (QWERTY)"
+		letters := []string{"a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z"}
+		letterStats := s.Config.Stats.LetterStatsEN
+
+		if s.Language == state.LangRU {
+			langName = "РУССКИЙ (ЙЦУКЕН)"
+			letters = []string{"а", "б", "в", "г", "д", "е", "ё", "ж", "з", "и", "й", "к", "л", "м", "н", "о", "п", "р", "с", "т", "у", "ф", "х", "ц", "ч", "ш", "щ", "ъ", "ы", "ь", "э", "ю", "я"}
+			letterStats = s.Config.Stats.LetterStatsRU
+		}
+
+		infoTitle := fmt.Sprintf("ALPHABET MASTERY HEATMAP — %s", langName)
+		DrawText(dst, infoTitle, r.FaceSmall, cardX+r.S(36), gridY, ColorTextMuted)
+
+		cardsStartX := cardX + r.S(36)
+		cardStartY := gridY + r.S(16)
+		cols := 9
+		if s.Language == state.LangRU {
+			cols = 11
+		}
+		itemW := (cardW - r.S(72) - float32(cols-1)*r.S(8)) / float32(cols)
+		itemH := r.S(52)
+
+		for i, l := range letters {
+			col := i % cols
+			row := i / cols
+
+			ix := cardsStartX + float32(col)*(itemW+r.S(8))
+			iy := cardStartY + float32(row)*(itemH+r.S(8))
+
+			st, hasStat := letterStats[l]
+
+			borderClr := ColorBorderSub
+			bgClr := ColorSurfaceSub
+			speedStr := "--"
+			accStr := "--"
+			statusBadge := ColorTextDim
+
+			if hasStat && st.TotalHits > 0 {
+				speedStr = fmt.Sprintf("%.0f", st.AvgWPM)
+				accStr = fmt.Sprintf("%.0f%%", st.Accuracy)
+				if st.AvgWPM >= s.Config.TargetWPM && st.Accuracy >= 94 {
+					statusBadge = ColorAccentGreen
+					borderClr = ColorAccentGreen
+				} else {
+					statusBadge = ColorTextWarn
+					borderClr = ColorBorder
+				}
+			}
+
+			DrawRoundedRect(dst, ix, iy, itemW, itemH, r.S(8), bgClr)
+			StrokeRoundedRect(dst, ix, iy, itemW, itemH, r.S(8), 1, borderClr)
+
+			dispLetter := strings.ToUpper(l)
+			DrawText(dst, dispLetter, r.FaceButton, ix+r.S(10), iy+r.S(6), ColorTextLight)
+			DrawRoundedRect(dst, ix+itemW-r.S(12), iy+r.S(8), r.S(5), r.S(5), r.S(2.5), statusBadge)
+
+			infoSpeed := speedStr + " wpm"
+			DrawText(dst, infoSpeed, r.FaceSmall, ix+r.S(10), iy+r.S(22), ColorAccent)
+			DrawText(dst, accStr, r.FaceSmall, ix+r.S(10), iy+r.S(36), ColorTextDim)
+		}
+
+		// Weakest Letters Callout Box
+		weakBoxY := cardY + cardH - r.S(105)
+		weakBoxW := cardW - r.S(72)
+		weakBoxH := r.S(76)
+		DrawRoundedRect(dst, cardX+r.S(36), weakBoxY, weakBoxW, weakBoxH, r.S(10), ColorSurfaceSub)
+		StrokeRoundedRect(dst, cardX+r.S(36), weakBoxY, weakBoxW, weakBoxH, r.S(10), 1, ColorBorderSub)
+
+		DrawText(dst, "🎯 WEAKEST LETTERS & RECOMMENDATIONS", r.FaceSmall, cardX+r.S(48), weakBoxY+r.S(12), ColorAccent)
+
+		type LetterRank struct {
+			Letter string
+			WPM    float64
+			Acc    float64
+		}
+		var ranked []LetterRank
+		for _, l := range letters {
+			if st, ok := letterStats[l]; ok && st.TotalHits >= 5 {
+				ranked = append(ranked, LetterRank{Letter: strings.ToUpper(l), WPM: st.AvgWPM, Acc: st.Accuracy})
+			}
+		}
+
+		if len(ranked) == 0 {
+			recMsg := "Complete a few exercises in Trainer mode to discover your weakest letters and receive personalized drill recommendations."
+			DrawText(dst, recMsg, r.FaceSmall, cardX+r.S(48), weakBoxY+r.S(36), ColorTextMuted)
+		} else {
+			for a := 0; a < len(ranked)-1; a++ {
+				for b := a + 1; b < len(ranked); b++ {
+					if ranked[b].Acc < ranked[a].Acc || (ranked[b].Acc == ranked[a].Acc && ranked[b].WPM < ranked[a].WPM) {
+						ranked[a], ranked[b] = ranked[b], ranked[a]
+					}
+				}
+			}
+			limit := 4
+			if len(ranked) < limit {
+				limit = len(ranked)
+			}
+			parts := make([]string, 0, limit)
+			for i := 0; i < limit; i++ {
+				parts = append(parts, fmt.Sprintf("Letter [%s]: %.0f%% acc (%.0f WPM)", ranked[i].Letter, ranked[i].Acc, ranked[i].WPM))
+			}
+			recMsg := "Needs extra practice: " + strings.Join(parts, "  •  ")
+			DrawText(dst, recMsg, r.FaceSmall, cardX+r.S(48), weakBoxY+r.S(34), ColorTextLight)
+			tipMsg := "Tip: Practice slowly in Trainer mode to reinforce finger muscle memory before increasing speed."
+			DrawText(dst, tipMsg, r.FaceSmall, cardX+r.S(48), weakBoxY+r.S(52), ColorTextDim)
+		}
+	}
+}
+
 // renderUnlockBanner renders an animated celebration banner when a new letter is unlocked.
 func (r *UIRenderer) renderUnlockBanner(dst *ebiten.Image, s *state.AppState, screenW float32) {
-	bannerW := float32(420)
-	bannerH := float32(50)
+	bannerW := r.S(400)
+	bannerH := r.S(46)
 	bannerX := (screenW - bannerW) / 2
-	bannerY := float32(14)
+	bannerY := r.S(14)
 
-	// Smooth entry bounce / opacity
 	alpha := float32(1.0)
 	if s.UnlockBannerTimer < 0.5 {
 		alpha = s.UnlockBannerTimer / 0.5
@@ -900,8 +1531,8 @@ func (r *UIRenderer) renderUnlockBanner(dst *ebiten.Image, s *state.AppState, sc
 	bannerBg := RGBAWithAlpha(ColorSurface, uint8(alpha*255))
 	bannerBorder := RGBAWithAlpha(ColorAccentGreen, uint8(alpha*255))
 
-	DrawRoundedRect(dst, bannerX, bannerY, bannerW, bannerH, 25, bannerBg)
-	StrokeRoundedRect(dst, bannerX, bannerY, bannerW, bannerH, 25, 2, bannerBorder)
+	DrawRoundedRect(dst, bannerX, bannerY, bannerW, bannerH, r.S(23), bannerBg)
+	StrokeRoundedRect(dst, bannerX, bannerY, bannerW, bannerH, r.S(23), 1.5, bannerBorder)
 
 	msg := fmt.Sprintf("NEW LETTER UNLOCKED: '%s'!", strings.ToUpper(string(s.UnlockBannerRune)))
 	lblW, lblH := MeasureText(msg, r.FaceButton)

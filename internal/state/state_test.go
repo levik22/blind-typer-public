@@ -36,8 +36,8 @@ func TestStateCyrillicInput(t *testing.T) {
 	if s.ErrorCount != 1 {
 		t.Fatalf("Expected 1 error, got %d", s.ErrorCount)
 	}
-	if s.ShakeTimer <= 0 {
-		t.Fatal("Expected shake timer to be active after error")
+	if s.ShakeOffsetX != 0 {
+		t.Fatal("Expected shake offset to remain 0 after error (shake disabled)")
 	}
 
 	// Test backspace

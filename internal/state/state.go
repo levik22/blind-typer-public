@@ -1,6 +1,7 @@
 package state
 
 import (
+	"fmt"
 	"math"
 	"math/rand"
 	"strings"
@@ -85,6 +86,10 @@ type AppState struct {
 	// Progression celebration banner
 	UnlockBannerTimer float32
 	UnlockBannerRune  rune
+
+	// Statistics modal
+	IsStatsOpen bool
+	StatsTab    int // 0 = Overview & History, 1 = Letter Mastery
 
 	// Keyboards
 	LayoutQWERTY *layouts.KeyboardLayout
@@ -267,6 +272,65 @@ func (s *AppState) AdjustTargetWPM(delta float64) {
 	_ = s.Config.Save()
 }
 
+// SetTestSubMode changes between Time and Words mode.
+func (s *AppState) SetTestSubMode(m TestSubMode) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.TestSubMode == m {
+		return
+	}
+	s.TestSubMode = m
+	s.Config.TestSubMode = string(m)
+	s.resetSessionLocked()
+	go func() {
+		_ = s.Config.Save()
+	}()
+}
+
+// SetTimeLimit sets duration for time-based speed test.
+func (s *AppState) SetTimeLimit(limit int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.TimeLimit == limit {
+		return
+	}
+	s.TimeLimit = limit
+	s.Config.TimeLimit = limit
+	s.resetSessionLocked()
+	go func() {
+		_ = s.Config.Save()
+	}()
+}
+
+// SetWordLimit sets word count for words-based speed test.
+func (s *AppState) SetWordLimit(limit int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.WordLimit == limit {
+		return
+	}
+	s.WordLimit = limit
+	s.Config.WordLimit = limit
+	s.resetSessionLocked()
+	go func() {
+		_ = s.Config.Save()
+	}()
+}
+
+// ToggleStats toggles the statistics modal view.
+func (s *AppState) ToggleStats() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.IsStatsOpen = !s.IsStatsOpen
+}
+
+// SetStatsTab switches between Statistics tabs (0: Overview, 1: Letter Mastery).
+func (s *AppState) SetStatsTab(tab int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.StatsTab = tab
+}
+
 // TriggerKeyAnimation sets visual key press animation.
 func (s *AppState) TriggerKeyAnimation(r rune) {
 	low := unicode.ToLower(r)
@@ -287,7 +351,7 @@ func (s *AppState) ProcessRuneInput(r rune) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.IsCompleted {
+	if s.IsCompleted || s.IsStatsOpen {
 		return
 	}
 
@@ -317,8 +381,9 @@ func (s *AppState) ProcessRuneInput(r rune) {
 			s.InputRunes = append(s.InputRunes, r)
 			s.CursorIndex++
 
-			// Trigger shake effect on error
-			s.ShakeTimer = 14.0
+			// No screen shaking on error - serene and focused typing experience
+			s.ShakeTimer = 0
+			s.ShakeOffsetX = 0
 
 			if s.Mode == ModeTrainer {
 				s.Trainer.RecordKeystroke(expected, false)
@@ -338,7 +403,7 @@ func (s *AppState) ProcessBackspace() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.IsCompleted || len(s.InputRunes) == 0 {
+	if s.IsCompleted || s.IsStatsOpen || len(s.InputRunes) == 0 {
 		return
 	}
 
@@ -397,6 +462,27 @@ func (s *AppState) checkCompletion(now time.Time) {
 	} else {
 		// Trainer mode: completed when exercise text finishes
 		if s.CursorIndex >= len(s.TargetRunes) {
+			s.updateMetrics(now)
+
+			// Record trainer session in persistent statistics
+			rec := config.SessionRecord{
+				Timestamp:   now.Format("02.01 15:04"),
+				Mode:        "Trainer",
+				Language:    strings.ToUpper(string(s.Language)),
+				SubMode:     fmt.Sprintf("Target %.0f WPM", s.Config.TargetWPM),
+				WPM:         math.Round(s.LiveWPM*10) / 10,
+				RawWPM:      math.Round(s.LiveRawWPM*10) / 10,
+				Accuracy:    math.Round(s.LiveAccuracy*10) / 10,
+				DurationSec: math.Round(s.ElapsedSec*10) / 10,
+				Errors:      s.ErrorCount,
+				TotalChars:  s.TotalKeystrokes,
+			}
+			s.Config.RecordSession(rec)
+
+			for _, st := range s.Trainer.GetStatsCopy() {
+				s.Config.UpdateLetterStat(string(s.Language), string(st.Rune), st.CurrentWPM, st.Accuracy, st.TotalHits, st.CorrectHits)
+			}
+
 			// Check for letter unlocks!
 			newRune, unlocked := s.Trainer.CheckUnlock()
 			if unlocked {
@@ -409,10 +495,11 @@ func (s *AppState) checkCompletion(now time.Time) {
 				} else {
 					s.Config.UnlockedEN = s.Trainer.GetUnlockedStrings()
 				}
-				go func() {
-					_ = s.Config.Save()
-				}()
 			}
+
+			go func() {
+				_ = s.Config.Save()
+			}()
 
 			// Generate next exercise immediately in trainer mode without deadlock
 			s.resetSessionLocked()
@@ -425,14 +512,33 @@ func (s *AppState) checkCompletion(now time.Time) {
 		s.EndTime = now
 		s.updateMetrics(now)
 
+		subModeStr := fmt.Sprintf("%ds", s.TimeLimit)
+		if s.TestSubMode == SubModeWords {
+			subModeStr = fmt.Sprintf("%d words", s.WordLimit)
+		}
+		rec := config.SessionRecord{
+			Timestamp:   now.Format("02.01 15:04"),
+			Mode:        "Speed Test",
+			Language:    strings.ToUpper(string(s.Language)),
+			SubMode:     subModeStr,
+			WPM:         math.Round(s.LiveWPM*10) / 10,
+			RawWPM:      math.Round(s.LiveRawWPM*10) / 10,
+			Accuracy:    math.Round(s.LiveAccuracy*10) / 10,
+			DurationSec: math.Round(s.ElapsedSec*10) / 10,
+			Errors:      s.ErrorCount,
+			TotalChars:  s.TotalKeystrokes,
+		}
+		s.Config.RecordSession(rec)
+
 		// Record high score
 		scoreKey := string(s.Mode) + "_" + string(s.Language)
 		if s.LiveWPM > s.Config.HighScores[scoreKey] {
 			s.Config.HighScores[scoreKey] = math.Round(s.LiveWPM*10) / 10
-			go func() {
-				_ = s.Config.Save()
-			}()
 		}
+
+		go func() {
+			_ = s.Config.Save()
+		}()
 	}
 }
 
