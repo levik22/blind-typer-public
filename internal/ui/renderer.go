@@ -27,7 +27,7 @@ type ClickableRegion struct {
 	Action func()
 }
 
-// Precomputed 9-slice GPU textures and vertex indices for 120 FPS rendering
+// Precomputed 9-slice GPU textures and vertex indices for high performance
 var (
 	solidRoundedRectTex  *ebiten.Image
 	strokeRoundedRectTex *ebiten.Image
@@ -139,11 +139,13 @@ type UIRenderer struct {
 	FaceSmall  *text.GoTextFace // ~11pt base (UI - San Francisco)
 	FaceHero   *text.GoTextFace // ~38pt base (Results modal)
 
-	// Virtual Keyboard offscreen GPU cache for 120 FPS
-	cachedKeyboard      *ebiten.Image
-	cachedKeyboardLang  string
-	cachedKeyboardScale float32
-	cachedKeyboardW     float32
+	// Virtual Keyboard offscreen GPU cache
+	cachedKeyboard              *ebiten.Image
+	cachedKeyboardLang          string
+	cachedKeyboardMode          string
+	cachedKeyboardUnlockedCount int
+	cachedKeyboardScale         float32
+	cachedKeyboardW             float32
 
 	// Clickable UI regions
 	Clickables []ClickableRegion
@@ -193,7 +195,7 @@ func (r *UIRenderer) S(val float32) float32 {
 	return val * r.Scale
 }
 
-// DrawRoundedRect renders a filled anti-aliased rounded rectangle with zero CPU bezier tessellation.
+// DrawRoundedRect renders a filled anti-aliased rounded rectangle with zero CPU bezier math.
 func DrawRoundedRect(dst *ebiten.Image, x, y, w, h, radius float32, clr color.Color) {
 	if w <= 0 || h <= 0 {
 		return
@@ -241,11 +243,10 @@ func DrawRoundedRect(dst *ebiten.Image, x, y, w, h, radius float32, clr color.Co
 	}
 
 	var op ebiten.DrawTrianglesOptions
-	op.AntiAlias = true
 	dst.DrawTriangles(vertices[:], nineSliceIndices, solidRoundedRectTex, &op)
 }
 
-// StrokeRoundedRect renders an anti-aliased stroked rounded rectangle with zero CPU bezier tessellation.
+// StrokeRoundedRect renders an anti-aliased stroked rounded rectangle with zero CPU bezier math.
 func StrokeRoundedRect(dst *ebiten.Image, x, y, w, h, radius, strokeWidth float32, clr color.Color) {
 	if w <= 0 || h <= 0 {
 		return
@@ -293,7 +294,6 @@ func StrokeRoundedRect(dst *ebiten.Image, x, y, w, h, radius, strokeWidth float3
 	}
 
 	var op ebiten.DrawTrianglesOptions
-	op.AntiAlias = true
 	dst.DrawTriangles(vertices[:], nineSliceIndices, strokeRoundedRectTex, &op)
 }
 
@@ -358,7 +358,7 @@ func (r *UIRenderer) Render(screen *ebiten.Image, s *state.AppState, screenW, sc
 	// 1. Background (macOS native dark slate)
 	vector.DrawFilledRect(screen, 0, 0, wF, hF, ColorBg, false)
 
-	// 2. Top Bar with macOS Window Controls
+	// 2. Top Bar
 	r.renderTopBar(screen, s, wF)
 
 	// 3. Trainer Progress Bars or Test SubMode Bar
@@ -391,43 +391,15 @@ func (r *UIRenderer) Render(screen *ebiten.Image, s *state.AppState, screenW, sc
 	}
 }
 
-// renderTopBar renders macOS traffic lights, header title, segmented controls, and live metrics.
+// renderTopBar renders header title, segmented controls, and live metrics (with live FPS).
 func (r *UIRenderer) renderTopBar(dst *ebiten.Image, s *state.AppState, screenW float32) {
 	barY := r.S(18)
 
-	// 1. macOS Window Traffic Lights (🔴 🟡 🟢)
-	tlRadius := r.S(6)
-	tlY := barY + r.S(15)
+	// App Title / Logo (Clean native title, no redundant OS traffic light buttons)
+	DrawRoundedRect(dst, r.S(32), barY+r.S(6), r.S(8), r.S(24), r.S(3), ColorAccent)
+	DrawText(dst, "BLIND TYPER", r.FaceTitle, r.S(48), barY+r.S(8), ColorTextLight)
 
-	// Red: Close
-	redX := r.S(24)
-	DrawRoundedRect(dst, redX, tlY, r.S(12), r.S(12), tlRadius, ColorTrafficClose)
-	StrokeRoundedRect(dst, redX, tlY, r.S(12), r.S(12), tlRadius, 0.5, ColorBorder)
-	r.RegisterClickable("traffic_close", redX, tlY, r.S(12), r.S(12), func() {
-		os.Exit(0)
-	})
-
-	// Yellow: Minimize
-	yellowX := redX + r.S(18)
-	DrawRoundedRect(dst, yellowX, tlY, r.S(12), r.S(12), tlRadius, ColorTrafficMinimize)
-	StrokeRoundedRect(dst, yellowX, tlY, r.S(12), r.S(12), tlRadius, 0.5, ColorBorder)
-	r.RegisterClickable("traffic_min", yellowX, tlY, r.S(12), r.S(12), func() {
-		ebiten.MinimizeWindow()
-	})
-
-	// Green: Fullscreen Zoom
-	greenX := yellowX + r.S(18)
-	DrawRoundedRect(dst, greenX, tlY, r.S(12), r.S(12), tlRadius, ColorTrafficZoom)
-	StrokeRoundedRect(dst, greenX, tlY, r.S(12), r.S(12), tlRadius, 0.5, ColorBorder)
-	r.RegisterClickable("traffic_zoom", greenX, tlY, r.S(12), r.S(12), func() {
-		ebiten.SetFullscreen(!ebiten.IsFullscreen())
-	})
-
-	// App Title (Apple San Francisco)
-	titleX := greenX + r.S(24)
-	DrawText(dst, "Blind Typer", r.FaceTitle, titleX, barY+r.S(9), ColorTextLight)
-
-	// 2. Mode Switcher (macOS Segmented Control style)
+	// Mode Switcher (macOS Segmented Control style)
 	modeX := r.S(210)
 	modeW := r.S(224)
 	DrawRoundedRect(dst, modeX, barY+r.S(4), modeW, r.S(36), r.S(8), ColorSurfaceSub)
@@ -459,7 +431,7 @@ func (r *UIRenderer) renderTopBar(dst *ebiten.Image, s *state.AppState, screenW 
 		s.SwitchMode(state.ModeTest)
 	})
 
-	// 3. Language Switcher (EN | RU)
+	// Language Switcher (EN | RU)
 	langX := modeX + modeW + r.S(14)
 	langW := r.S(120)
 	DrawRoundedRect(dst, langX, barY+r.S(4), langW, r.S(36), r.S(8), ColorSurfaceSub)
@@ -490,7 +462,7 @@ func (r *UIRenderer) renderTopBar(dst *ebiten.Image, s *state.AppState, screenW 
 		s.SwitchLanguage(state.LangRU)
 	})
 
-	// 4. Statistics Button [ Stats (F3) ]
+	// Statistics Button [ Stats (F3) ]
 	statsBtnX := langX + langW + r.S(14)
 	statsBtnW := r.S(110)
 	statsBtnBg := ColorSurfaceSub
@@ -506,18 +478,21 @@ func (r *UIRenderer) renderTopBar(dst *ebiten.Image, s *state.AppState, screenW 
 		s.ToggleStats()
 	})
 
-	// 5. Live Metrics Pill on Right
-	statsX := screenW - r.S(300)
-	DrawRoundedRect(dst, statsX, barY+r.S(4), r.S(276), r.S(36), r.S(8), ColorSurfaceSub)
-	StrokeRoundedRect(dst, statsX, barY+r.S(4), r.S(276), r.S(36), r.S(8), 1, ColorBorderSub)
+	// Live Metrics Pill on Right (FPS, WPM, ACC)
+	statsW := r.S(370)
+	statsX := screenW - statsW - r.S(32)
+	DrawRoundedRect(dst, statsX, barY+r.S(4), statsW, r.S(36), r.S(8), ColorSurfaceSub)
+	StrokeRoundedRect(dst, statsX, barY+r.S(4), statsW, r.S(36), r.S(8), 1, ColorBorderSub)
 
+	fpsText := fmt.Sprintf("%.0f FPS", ebiten.ActualFPS())
 	wpmText := fmt.Sprintf("%.1f WPM", s.LiveWPM)
 	accText := fmt.Sprintf("%.0f%% ACC", s.LiveAccuracy)
-	DrawText(dst, wpmText, r.FaceButton, statsX+r.S(16), barY+r.S(14), ColorAccent)
-	DrawText(dst, accText, r.FaceButton, statsX+r.S(116), barY+r.S(14), ColorTextLight)
+	DrawText(dst, fpsText, r.FaceButton, statsX+r.S(14), barY+r.S(14), ColorAccentGreen)
+	DrawText(dst, wpmText, r.FaceButton, statsX+r.S(96), barY+r.S(14), ColorAccent)
+	DrawText(dst, accText, r.FaceButton, statsX+r.S(196), barY+r.S(14), ColorTextLight)
 
 	// Reset button
-	restartX := statsX + r.S(210)
+	restartX := statsX + statsW - r.S(68)
 	DrawRoundedRect(dst, restartX, barY+r.S(7), r.S(58), r.S(30), r.S(6), ColorSurfaceAct)
 	DrawText(dst, "Reset", r.FaceSmall, restartX+r.S(12), barY+r.S(15), ColorTextMuted)
 	r.RegisterClickable("btn_reset", restartX, barY+r.S(7), r.S(58), r.S(30), func() {
@@ -525,17 +500,17 @@ func (r *UIRenderer) renderTopBar(dst *ebiten.Image, s *state.AppState, screenW 
 	})
 }
 
-// renderTrainerProgress renders modern segmented progress cards for touch-typing trainer.
+// renderTrainerProgress renders Keybr-like letter mastery progress row and Target WPM controls.
 func (r *UIRenderer) renderTrainerProgress(dst *ebiten.Image, s *state.AppState, screenW, topY float32) {
 	barW := screenW - r.S(64)
 	DrawRoundedRect(dst, r.S(32), topY, barW, r.S(44), r.S(8), ColorSurfaceSub)
 	StrokeRoundedRect(dst, r.S(32), topY, barW, r.S(44), r.S(8), 1, ColorBorderSub)
 
-	// Target WPM Controls
+	// Target WPM Controls: "TARGET: [-] 35 WPM [+]"
 	targetLabelX := r.S(48)
 	DrawText(dst, "TARGET:", r.FaceSmall, targetLabelX, topY+r.S(15), ColorTextMuted)
 
-	btnMinusX := targetLabelX + r.S(60)
+	btnMinusX := targetLabelX + r.S(58)
 	DrawRoundedRect(dst, btnMinusX, topY+r.S(8), r.S(26), r.S(28), r.S(6), ColorSurface)
 	StrokeRoundedRect(dst, btnMinusX, topY+r.S(8), r.S(26), r.S(28), r.S(6), 1, ColorBorder)
 	DrawText(dst, "-", r.FaceButton, btnMinusX+r.S(9), topY+r.S(13), ColorTextLight)
@@ -544,9 +519,9 @@ func (r *UIRenderer) renderTrainerProgress(dst *ebiten.Image, s *state.AppState,
 	})
 
 	wpmStr := fmt.Sprintf("%.0f WPM", s.Config.TargetWPM)
-	DrawText(dst, wpmStr, r.FaceButton, btnMinusX+r.S(36), topY+r.S(13), ColorAccent)
+	DrawText(dst, wpmStr, r.FaceButton, btnMinusX+r.S(34), topY+r.S(13), ColorAccent)
 
-	btnPlusX := btnMinusX + r.S(110)
+	btnPlusX := btnMinusX + r.S(106)
 	DrawRoundedRect(dst, btnPlusX, topY+r.S(8), r.S(26), r.S(28), r.S(6), ColorSurface)
 	StrokeRoundedRect(dst, btnPlusX, topY+r.S(8), r.S(26), r.S(28), r.S(6), 1, ColorBorder)
 	DrawText(dst, "+", r.FaceButton, btnPlusX+r.S(8), topY+r.S(13), ColorTextLight)
@@ -555,49 +530,67 @@ func (r *UIRenderer) renderTrainerProgress(dst *ebiten.Image, s *state.AppState,
 	})
 
 	// Vertical separator
-	sepX := btnPlusX + r.S(48)
-	vector.StrokeLine(dst, sepX, topY+r.S(10), sepX, topY+r.S(34), 1, ColorBorderSub, false)
+	sepX := btnPlusX + r.S(42)
+	vector.StrokeLine(dst, sepX, topY+r.S(8), sepX, topY+r.S(36), 1, ColorBorderSub, false)
 
-	// Focus Rune Badge
-	focusX := sepX + r.S(24)
-	DrawText(dst, "FOCUS:", r.FaceSmall, focusX, topY+r.S(15), ColorTextMuted)
-	focusRune := string(unicode.ToUpper(s.Trainer.FocusRune))
-	if focusRune != "" && focusRune != "\x00" {
-		DrawRoundedRect(dst, focusX+r.S(54), topY+r.S(8), r.S(28), r.S(28), r.S(6), ColorSurfaceAct)
-		StrokeRoundedRect(dst, focusX+r.S(54), topY+r.S(8), r.S(28), r.S(28), r.S(6), 1, ColorAccent)
-		DrawText(dst, focusRune, r.FaceButton, focusX+r.S(63), topY+r.S(13), ColorAccent)
-	}
+	// Letter Mastery Badges with live mini progress bars
+	badgesStartX := sepX + r.S(16)
+	stats := s.Trainer.GetStatsCopy()
 
-	// Unlocked Runes Pills
-	unlockedX := focusX + r.S(100)
-	DrawText(dst, "UNLOCKED:", r.FaceSmall, unlockedX, topY+r.S(15), ColorTextMuted)
-
-	unlockedRunes := s.Trainer.UnlockedRunes
-	badgeStartX := unlockedX + r.S(80)
-	for i, rChar := range unlockedRunes {
-		if i > 14 {
+	badgeSpacing := r.S(44)
+	for i, st := range stats {
+		bx := badgesStartX + float32(i)*badgeSpacing
+		if bx+r.S(40) > screenW-r.S(48) {
 			break
 		}
-		bx := badgeStartX + float32(i)*r.S(40)
-		isFocus := (rChar == s.Trainer.FocusRune)
 
-		bg := ColorSurface
-		border := ColorBorder
-		txtColor := ColorTextMuted
-		if isFocus {
-			bg = ColorSurfaceAct
-			border = ColorAccent
-			txtColor = ColorAccent
+		// Progress ratio towards target WPM
+		ratio := float32(st.CurrentWPM / s.Config.TargetWPM)
+		if ratio > 1.0 {
+			ratio = 1.0
+		}
+		if ratio < 0.0 {
+			ratio = 0.0
 		}
 
-		DrawRoundedRect(dst, bx, topY+r.S(8), r.S(34), r.S(28), r.S(6), bg)
-		StrokeRoundedRect(dst, bx, topY+r.S(8), r.S(34), r.S(28), r.S(6), 1, border)
-		charStr := string(unicode.ToUpper(rChar))
-		DrawText(dst, charStr, r.FaceButton, bx+r.S(11), topY+r.S(13), txtColor)
+		// Color based on mastery (Green = Mastered, Orange/Yellow = Problematic/In progress, Dim = Needs samples)
+		statusClr := ColorTextDim
+		if len(st.Samples) >= 5 {
+			if st.IsMastered(s.Config.TargetWPM) {
+				statusClr = ColorAccentGreen // Mastered!
+			} else {
+				statusClr = ColorTextWarn // In progress / problematic
+			}
+		}
+
+		// Badge background
+		isFocus := (st.Rune == s.Trainer.FocusRune)
+		badgeBg := ColorSurface
+		if isFocus {
+			badgeBg = ColorSurfaceAct
+		}
+		DrawRoundedRect(dst, bx, topY+r.S(6), r.S(36), r.S(32), r.S(6), badgeBg)
+		if isFocus {
+			StrokeRoundedRect(dst, bx, topY+r.S(6), r.S(36), r.S(32), r.S(6), 1.5, ColorAccent)
+		} else {
+			StrokeRoundedRect(dst, bx, topY+r.S(6), r.S(36), r.S(32), r.S(6), 1, ColorBorder)
+		}
+
+		// Letter character (uppercase display)
+		charStr := strings.ToUpper(string(st.Rune))
+		DrawText(dst, charStr, r.FaceButton, bx+r.S(13), topY+r.S(9), ColorTextLight)
+
+		// Mini progress bar under letter
+		barWidth := r.S(26)
+		fillWidth := barWidth * ratio
+		DrawRoundedRect(dst, bx+r.S(5), topY+r.S(29), barWidth, r.S(3), r.S(1.5), ColorBorder)
+		if fillWidth > 1 {
+			DrawRoundedRect(dst, bx+r.S(5), topY+r.S(29), fillWidth, r.S(3), r.S(1.5), statusClr)
+		}
 	}
 }
 
-// renderTestSubModeBar renders options for Speed Test mode.
+// renderTestSubModeBar renders Speed Test sub-modes (Time, Words) and Punctuation toggle.
 func (r *UIRenderer) renderTestSubModeBar(dst *ebiten.Image, s *state.AppState, screenW, topY float32) {
 	barW := screenW - r.S(64)
 	DrawRoundedRect(dst, r.S(32), topY, barW, r.S(44), r.S(8), ColorSurfaceSub)
@@ -634,9 +627,9 @@ func (r *UIRenderer) renderTestSubModeBar(dst *ebiten.Image, s *state.AppState, 
 		s.SetTestSubMode(state.SubModeWords)
 	})
 
-	curX += wordW + r.S(24)
+	curX += wordW + r.S(16)
 	vector.StrokeLine(dst, curX, topY+r.S(10), curX, topY+r.S(34), 1, ColorBorderSub, false)
-	curX += r.S(24)
+	curX += r.S(16)
 
 	if isTime {
 		options := []int{15, 30, 60}
@@ -662,15 +655,6 @@ func (r *UIRenderer) renderTestSubModeBar(dst *ebiten.Image, s *state.AppState, 
 			})
 			curX += optW + r.S(8)
 		}
-
-		if s.IsStarted && !s.IsCompleted {
-			remaining := float64(s.TimeLimit) - s.ElapsedSec
-			if remaining < 0 {
-				remaining = 0
-			}
-			remStr := fmt.Sprintf("Time: %.1fs", remaining)
-			DrawText(dst, remStr, r.FaceButton, screenW-r.S(180), topY+r.S(13), ColorAccent)
-		}
 	} else {
 		options := []int{10, 25, 50, 100}
 		for _, opt := range options {
@@ -695,11 +679,42 @@ func (r *UIRenderer) renderTestSubModeBar(dst *ebiten.Image, s *state.AppState, 
 			})
 			curX += optW + r.S(8)
 		}
+	}
 
-		if s.IsStarted && !s.IsCompleted {
+	curX += r.S(12)
+	vector.StrokeLine(dst, curX, topY+r.S(10), curX, topY+r.S(34), 1, ColorBorderSub, false)
+	curX += r.S(16)
+
+	// Punctuation Toggle: [ Punctuation ]
+	punctW := r.S(116)
+	punctBg := ColorSurface
+	punctTxt := ColorTextMuted
+	if s.Punctuation {
+		punctBg = ColorSurfaceAct
+		punctTxt = ColorAccent
+	}
+	DrawRoundedRect(dst, curX, topY+r.S(7), punctW, r.S(30), r.S(6), punctBg)
+	if s.Punctuation {
+		StrokeRoundedRect(dst, curX, topY+r.S(7), punctW, r.S(30), r.S(6), 1, ColorAccent)
+	}
+	DrawText(dst, "Punctuation", r.FaceButton, curX+r.S(14), topY+r.S(13), punctTxt)
+	r.RegisterClickable("btn_toggle_punct", curX, topY+r.S(7), punctW, r.S(30), func() {
+		s.TogglePunctuation()
+	})
+
+	// Progress indicator on the right
+	if s.IsStarted && !s.IsCompleted {
+		if isTime {
+			remaining := float64(s.TimeLimit) - s.ElapsedSec
+			if remaining < 0 {
+				remaining = 0
+			}
+			remStr := fmt.Sprintf("Time: %.1fs", remaining)
+			DrawText(dst, remStr, r.FaceButton, screenW-r.S(170), topY+r.S(13), ColorAccent)
+		} else {
 			wordsDone := s.CursorIndex / 5
-			remStr := fmt.Sprintf("Progress: %d / %d words", wordsDone, s.WordLimit)
-			DrawText(dst, remStr, r.FaceButton, screenW-r.S(240), topY+r.S(13), ColorAccent)
+			remStr := fmt.Sprintf("%d / %d words", wordsDone, s.WordLimit)
+			DrawText(dst, remStr, r.FaceButton, screenW-r.S(170), topY+r.S(13), ColorAccent)
 		}
 	}
 }
@@ -880,6 +895,8 @@ func (r *UIRenderer) buildCachedKeyboard(s *state.AppState, screenW float32) {
 	cacheW := int(screenW)
 	r.cachedKeyboard = ebiten.NewImage(cacheW, cacheH)
 	r.cachedKeyboardLang = string(s.Language)
+	r.cachedKeyboardMode = string(s.Mode)
+	r.cachedKeyboardUnlockedCount = len(s.Trainer.UnlockedRunes)
 	r.cachedKeyboardScale = r.Scale
 	r.cachedKeyboardW = screenW
 
@@ -900,12 +917,29 @@ func (r *UIRenderer) buildCachedKeyboard(s *state.AppState, screenW float32) {
 				w = unitW
 			}
 
-			// Render resting keycap (Apple Magic Keyboard dark style)
-			DrawRoundedRect(r.cachedKeyboard, rowX, curY, w, keyH, r.S(6), ColorKeyBg)
-			StrokeRoundedRect(r.cachedKeyboard, rowX, curY, w, keyH, r.S(6), 1, ColorKeyBorder)
+			// In Trainer mode, check if key is currently unlocked
+			isLocked := false
+			if s.Mode == state.ModeTrainer && !k.IsSpecial {
+				if !s.Trainer.IsRuneUnlocked(k.Primary) {
+					isLocked = true
+				}
+			}
 
-			// Finger zone pastel bar
-			if k.FingerZone >= 0 && k.FingerZone < len(FingerZoneColors) {
+			keyBg := ColorKeyBg
+			keyBorder := ColorKeyBorder
+			keyTextClr := ColorKeyText
+			if isLocked {
+				keyBg = ColorSurfaceSub
+				keyBorder = ColorBorderSub
+				keyTextClr = ColorTextDim
+			}
+
+			// Render resting keycap
+			DrawRoundedRect(r.cachedKeyboard, rowX, curY, w, keyH, r.S(6), keyBg)
+			StrokeRoundedRect(r.cachedKeyboard, rowX, curY, w, keyH, r.S(6), 1, keyBorder)
+
+			// Finger zone pastel bar (only for unlocked keys)
+			if !isLocked && k.FingerZone >= 0 && k.FingerZone < len(FingerZoneColors) {
 				zoneColor := FingerZoneColors[k.FingerZone]
 				zoneBarW := w - r.S(16)
 				if zoneBarW > 0 {
@@ -923,7 +957,7 @@ func (r *UIRenderer) buildCachedKeyboard(s *state.AppState, screenW float32) {
 			txtX := rowX + (w-txtW)/2
 			txtY := curY + (keyH-txtH)/2 + r.S(1)
 
-			DrawText(r.cachedKeyboard, label, labelFace, txtX, txtY, ColorKeyText)
+			DrawText(r.cachedKeyboard, label, labelFace, txtX, txtY, keyTextClr)
 			rowX += w + gap
 		}
 		curY += keyH + gap
@@ -937,8 +971,13 @@ func (r *UIRenderer) renderVirtualKeyboard(dst *ebiten.Image, s *state.AppState,
 		return
 	}
 
-	// 1. Rebuild keyboard cache if needed (only on resize/language switch)
-	if r.cachedKeyboard == nil || r.cachedKeyboardLang != string(s.Language) || r.cachedKeyboardScale != r.Scale || r.cachedKeyboardW != screenW {
+	// 1. Rebuild keyboard cache if needed
+	if r.cachedKeyboard == nil ||
+		r.cachedKeyboardLang != string(s.Language) ||
+		r.cachedKeyboardMode != string(s.Mode) ||
+		r.cachedKeyboardUnlockedCount != len(s.Trainer.UnlockedRunes) ||
+		r.cachedKeyboardScale != r.Scale ||
+		r.cachedKeyboardW != screenW {
 		r.buildCachedKeyboard(s, screenW)
 	}
 
@@ -1043,7 +1082,7 @@ func (r *UIRenderer) renderVirtualKeyboard(dst *ebiten.Image, s *state.AppState,
 		curY += keyH + gap
 	}
 
-	// 4. Modern macOS Hand & Finger Guidance System (Answers Question #4)
+	// 4. Modern macOS Hand & Finger Guidance System
 	r.renderHandFingerGuide(dst, screenW, curY+r.S(10), nextFingerZone, nextExpectedRune)
 }
 

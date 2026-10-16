@@ -260,6 +260,14 @@ func (t *TrainerEngine) GetUnlockedRunes() []rune {
 	return res
 }
 
+// IsRuneUnlocked checks whether a given rune is currently unlocked in the trainer.
+func (t *TrainerEngine) IsRuneUnlocked(r rune) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	_, ok := t.Stats[unicode.ToLower(r)]
+	return ok
+}
+
 // GetUnlockedStrings returns unlocked runes as []string for JSON saving.
 func (t *TrainerEngine) GetUnlockedStrings() []string {
 	t.mu.Lock()

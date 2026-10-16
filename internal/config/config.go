@@ -51,6 +51,7 @@ type Config struct {
 	TimeLimit   int                `json:"time_limit"`   // 15, 30, 60
 	WordLimit   int                `json:"word_limit"`   // 10, 25, 50, 100
 	TargetWPM   float64            `json:"target_wpm"`   // e.g. 35.0
+	Punctuation bool               `json:"punctuation"`  // whether punctuation is enabled in speed test
 	UnlockedEN  []string           `json:"unlocked_en"`  // unlocked runes for EN trainer
 	UnlockedRU  []string           `json:"unlocked_ru"`  // unlocked runes for RU trainer
 	HighScores  map[string]float64 `json:"high_scores"`  // mode key -> best WPM
@@ -66,6 +67,7 @@ func DefaultConfig() *Config {
 		TimeLimit:   30,
 		WordLimit:   25,
 		TargetWPM:   35.0,
+		Punctuation: false,
 		UnlockedEN:  []string{"e", "n", "i", "t", "r", "l"},
 		UnlockedRU:  []string{"о", "а", "е", "и", "н", "т"},
 		HighScores:  make(map[string]float64),

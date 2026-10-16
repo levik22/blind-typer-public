@@ -48,8 +48,9 @@ type AppState struct {
 	Mode        AppMode
 	Language    Language
 	TestSubMode TestSubMode
-	TimeLimit   int // 15, 30, 60
-	WordLimit   int // 10, 25, 50, 100
+	TimeLimit   int  // 15, 30, 60
+	WordLimit   int  // 10, 25, 50, 100
+	Punctuation bool // whether punctuation and capitalization are enabled in speed test
 
 	// Active text & input
 	TargetRunes     []rune
@@ -132,6 +133,7 @@ func NewAppState() *AppState {
 		TestSubMode:    appSubMode,
 		TimeLimit:      cfg.TimeLimit,
 		WordLimit:      cfg.WordLimit,
+		Punctuation:    cfg.Punctuation,
 		LayoutQWERTY:   layouts.BuildQWERTY(),
 		LayoutJCUKEN:   layouts.BuildJCUKEN(),
 		ActiveKeys:     make(map[rune]*ActiveKeyVisual),
@@ -189,7 +191,7 @@ func (s *AppState) resetSessionLocked() {
 	if s.Mode == ModeTrainer {
 		s.TargetRunes = s.Trainer.GenerateExercise()
 	} else {
-		// Test mode: generate words
+		// Speed Test mode: coherent words or sentences
 		count := 35
 		if s.TestSubMode == SubModeWords {
 			count = s.WordLimit
@@ -204,18 +206,34 @@ func (s *AppState) resetSessionLocked() {
 			}
 		}
 
-		var words []string
-		dict := layouts.EnglishWords
-		if s.Language == LangRU {
-			dict = layouts.RussianWords
+		if s.Punctuation {
+			// Coherent sentences with punctuation and capitalization
+			sentences := layouts.EnglishSentences
+			if s.Language == LangRU {
+				sentences = layouts.RussianSentences
+			}
+			var words []string
+			for len(words) < count {
+				sent := sentences[s.rng.Intn(len(sentences))]
+				sentWords := strings.Fields(sent)
+				words = append(words, sentWords...)
+			}
+			if len(words) > count && s.TestSubMode == SubModeWords {
+				words = words[:count]
+			}
+			s.TargetRunes = []rune(strings.Join(words, " "))
+		} else {
+			// Clean words without punctuation
+			dict := layouts.EnglishWords
+			if s.Language == LangRU {
+				dict = layouts.RussianWords
+			}
+			var words []string
+			for i := 0; i < count; i++ {
+				words = append(words, layouts.CleanWord(dict[s.rng.Intn(len(dict))]))
+			}
+			s.TargetRunes = []rune(strings.Join(words, " "))
 		}
-
-		for i := 0; i < count; i++ {
-			w := dict[s.rng.Intn(len(dict))]
-			words = append(words, layouts.CleanWord(w))
-		}
-		joined := strings.Join(words, " ")
-		s.TargetRunes = []rune(joined)
 	}
 }
 
@@ -311,6 +329,18 @@ func (s *AppState) SetWordLimit(limit int) {
 	}
 	s.WordLimit = limit
 	s.Config.WordLimit = limit
+	s.resetSessionLocked()
+	go func() {
+		_ = s.Config.Save()
+	}()
+}
+
+// TogglePunctuation toggles punctuation and capitalization in Speed Test mode.
+func (s *AppState) TogglePunctuation() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.Punctuation = !s.Punctuation
+	s.Config.Punctuation = s.Punctuation
 	s.resetSessionLocked()
 	go func() {
 		_ = s.Config.Save()

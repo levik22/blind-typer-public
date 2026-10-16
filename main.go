@@ -140,7 +140,7 @@ func main() {
 	ebiten.SetWindowSize(BaseScreenWidth, BaseScreenHeight)
 	ebiten.SetWindowTitle("Blind Typer — Minimalist Touch Typing & Speed Test")
 	ebiten.SetWindowResizingMode(ebiten.WindowResizingModeEnabled)
-	ebiten.SetTPS(ebiten.SyncWithFPS) // Silky smooth 60/120 FPS on ProMotion
+	ebiten.SetTPS(60) // Stable 60 FPS without GLFW VSync throttling
 
 	game, err := NewGame()
 	if err != nil {
