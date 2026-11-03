@@ -11,10 +11,10 @@ import (
 const ConfigFileName = "config.json"
 
 type SessionRecord struct {
-	Timestamp   string  `json:"timestamp"`    // e.g. "15.10 21:45"
-	Mode        string  `json:"mode"`         // "Speed Test" or "Trainer"
-	Language    string  `json:"language"`     // "EN" or "RU"
-	SubMode     string  `json:"submode"`      // "30s", "25 words", "Trainer"
+	Timestamp   string  `json:"timestamp"` // e.g. "15.10 21:45"
+	Mode        string  `json:"mode"`      // "Speed Test" or "Trainer"
+	Language    string  `json:"language"`  // "EN" or "RU"
+	SubMode     string  `json:"submode"`   // "30s", "25 words", "Trainer"
 	WPM         float64 `json:"wpm"`
 	RawWPM      float64 `json:"raw_wpm"`
 	Accuracy    float64 `json:"accuracy"`
@@ -52,8 +52,8 @@ type Config struct {
 	WordLimit   int                `json:"word_limit"`   // 10, 25, 50, 100
 	TargetWPM   float64            `json:"target_wpm"`   // e.g. 35.0
 	Punctuation bool               `json:"punctuation"`  // whether punctuation is enabled in speed test
-	UnlockedEN  []string           `json:"unlocked_en"`  // unlocked runes for EN trainer
-	UnlockedRU  []string           `json:"unlocked_ru"`  // unlocked runes for RU trainer
+	UnlockedEN  []string           `json:"unlocked_en"`  // selected letters for EN trainer (legacy JSON key)
+	UnlockedRU  []string           `json:"unlocked_ru"`  // selected letters for RU trainer (legacy JSON key)
 	HighScores  map[string]float64 `json:"high_scores"`  // mode key -> best WPM
 	Stats       UserStats          `json:"stats"`        // persistent learning progress & stats
 	mu          sync.Mutex         `json:"-"`
@@ -177,8 +177,8 @@ func (c *Config) RecordSession(rec SessionRecord) {
 		c.Stats.AvgAccuracy = math.Round(rec.Accuracy*10) / 10
 	} else {
 		n := float64(c.Stats.TotalSessions)
-		c.Stats.AvgWPM = math.Round((((c.Stats.AvgWPM * (n - 1)) + rec.WPM) / n) * 10) / 10
-		c.Stats.AvgAccuracy = math.Round((((c.Stats.AvgAccuracy * (n - 1)) + rec.Accuracy) / n) * 10) / 10
+		c.Stats.AvgWPM = math.Round((((c.Stats.AvgWPM*(n-1))+rec.WPM)/n)*10) / 10
+		c.Stats.AvgAccuracy = math.Round((((c.Stats.AvgAccuracy*(n-1))+rec.Accuracy)/n)*10) / 10
 	}
 
 	// Prepend to recent sessions, keep last 30

@@ -16,7 +16,7 @@ var (
 	DefaultENQueue   = []rune{'s', 'a', 'u', 'o', 'd', 'y', 'c', 'h', 'g', 'm', 'p', 'b', 'k', 'v', 'w', 'f', 'z', 'x', 'q', 'j'}
 
 	DefaultRUInitial = []rune{'о', 'а', 'е', 'и', 'н', 'т'}
-	DefaultRUQueue   = []rune{'р', 'с', 'л', 'в', 'к', 'п', 'м', 'у', 'д', 'я', 'ы', 'ь', 'з', 'б', 'г', 'й', 'ч', 'ю', 'х', 'ж', 'ш', 'ц', 'щ', 'ф', 'э', 'ъ'}
+	DefaultRUQueue   = []rune{'р', 'с', 'л', 'в', 'к', 'п', 'м', 'у', 'д', 'я', 'ы', 'ь', 'з', 'б', 'г', 'й', 'ч', 'ю', 'х', 'ж', 'ш', 'ц', 'щ', 'ф', 'э', 'ъ', 'ё'}
 )
 
 // KeystrokeSample stores timing and correctness for a single rune hit.
@@ -27,14 +27,14 @@ type KeystrokeSample struct {
 
 // RuneStat tracks performance metrics over the last 20 keystrokes for a specific rune.
 type RuneStat struct {
-	Rune         rune
-	Samples      []KeystrokeSample
-	MaxSamples   int
-	LastPress    time.Time
-	CurrentWPM   float64
-	Accuracy     float64
-	TotalHits    int
-	CorrectHits  int
+	Rune        rune
+	Samples     []KeystrokeSample
+	MaxSamples  int
+	LastPress   time.Time
+	CurrentWPM  float64
+	Accuracy    float64
+	TotalHits   int
+	CorrectHits int
 }
 
 func NewRuneStat(r rune) *RuneStat {
@@ -105,15 +105,15 @@ func (rs *RuneStat) IsMastered(targetWPM float64) bool {
 
 // TrainerEngine manages progression, letter unlocking, and text generation.
 type TrainerEngine struct {
-	Language       string // "en" or "ru"
-	UnlockedRunes  []rune
-	LockedQueue    []rune
-	FocusRune      rune
-	TargetWPM      float64
-	Stats          map[rune]*RuneStat
-	LastKeyTime    time.Time
-	rng            *rand.Rand
-	mu             sync.Mutex
+	Language      string // "en" or "ru"
+	UnlockedRunes []rune
+	LockedQueue   []rune
+	FocusRune     rune
+	TargetWPM     float64
+	Stats         map[rune]*RuneStat
+	LastKeyTime   time.Time
+	rng           *rand.Rand
+	mu            sync.Mutex
 }
 
 func NewTrainerEngine(lang string, savedUnlocked []string, targetWPM float64) *TrainerEngine {
@@ -132,29 +132,30 @@ func (t *TrainerEngine) initLetters(saved []string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	var initialPool []rune
-	var fullQueue []rune
-
+	initialPool := DefaultENInitial
 	if t.Language == "ru" {
-		initialPool = append([]rune{}, DefaultRUInitial...)
-		fullQueue = append([]rune{}, DefaultRUQueue...)
-	} else {
-		initialPool = append([]rune{}, DefaultENInitial...)
-		fullQueue = append([]rune{}, DefaultENQueue...)
+		initialPool = DefaultRUInitial
+	}
+	fullQueue := t.availableRunes()
+	allowed := make(map[rune]bool, len(fullQueue))
+	for _, r := range fullQueue {
+		allowed[r] = true
 	}
 
-	// If saved runes provided, restore them
+	// Validate old configs as well as manually selected letters.
 	unlockedMap := make(map[rune]bool)
-	if len(saved) > 0 {
-		for _, s := range saved {
-			runes := []rune(s)
-			if len(runes) > 0 {
-				r := unicode.ToLower(runes[0])
-				unlockedMap[r] = true
-				t.UnlockedRunes = append(t.UnlockedRunes, r)
-			}
+	for _, value := range saved {
+		runes := []rune(value)
+		if len(runes) != 1 {
+			continue
 		}
-	} else {
+		r := unicode.ToLower(runes[0])
+		if allowed[r] && !unlockedMap[r] {
+			unlockedMap[r] = true
+			t.UnlockedRunes = append(t.UnlockedRunes, r)
+		}
+	}
+	if len(t.UnlockedRunes) == 0 {
 		for _, r := range initialPool {
 			unlockedMap[r] = true
 			t.UnlockedRunes = append(t.UnlockedRunes, r)
@@ -179,6 +180,67 @@ func (t *TrainerEngine) initLetters(saved []string) {
 			t.Stats[r] = NewRuneStat(r)
 		}
 	}
+}
+
+// availableRunes returns the complete alphabet in the existing learning order.
+func (t *TrainerEngine) availableRunes() []rune {
+	if t.Language == "ru" {
+		return append(append([]rune{}, DefaultRUInitial...), DefaultRUQueue...)
+	}
+	return append(append([]rune{}, DefaultENInitial...), DefaultENQueue...)
+}
+
+// ToggleRune changes the exercise alphabet while retaining recorded statistics.
+// It rejects non-alphabet characters and removal of the final selected letter.
+func (t *TrainerEngine) ToggleRune(r rune) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	r = unicode.ToLower(r)
+	allowed := false
+	for _, candidate := range t.availableRunes() {
+		if candidate == r {
+			allowed = true
+			break
+		}
+	}
+	if !allowed {
+		return false
+	}
+	for i, selected := range t.UnlockedRunes {
+		if selected == r {
+			if len(t.UnlockedRunes) == 1 {
+				return false
+			}
+			t.UnlockedRunes = append(t.UnlockedRunes[:i], t.UnlockedRunes[i+1:]...)
+			if t.FocusRune == r {
+				t.FocusRune = t.UnlockedRunes[len(t.UnlockedRunes)-1]
+			}
+			return true
+		}
+	}
+	t.UnlockedRunes = append(t.UnlockedRunes, r)
+	if t.Stats[r] == nil {
+		t.Stats[r] = NewRuneStat(r)
+	}
+	t.FocusRune = r
+	return true
+}
+
+// SelectAllRunes enables the complete alphabet for the current language.
+func (t *TrainerEngine) SelectAllRunes() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	all := t.availableRunes()
+	if len(t.UnlockedRunes) == len(all) {
+		return false
+	}
+	t.UnlockedRunes = all
+	for _, r := range all {
+		if t.Stats[r] == nil {
+			t.Stats[r] = NewRuneStat(r)
+		}
+	}
+	return true
 }
 
 // RecordKeystroke registers timing between keystrokes for a rune.
@@ -264,8 +326,12 @@ func (t *TrainerEngine) GetUnlockedRunes() []rune {
 func (t *TrainerEngine) IsRuneUnlocked(r rune) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	_, ok := t.Stats[unicode.ToLower(r)]
-	return ok
+	for _, selected := range t.UnlockedRunes {
+		if selected == unicode.ToLower(r) {
+			return true
+		}
+	}
+	return false
 }
 
 // GetUnlockedStrings returns unlocked runes as []string for JSON saving.

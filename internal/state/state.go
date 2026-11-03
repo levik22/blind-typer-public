@@ -73,16 +73,16 @@ type AppState struct {
 	LiveAccuracy float64
 
 	// Animations
-	CaretTargetX    float32
-	CaretTargetY    float32
-	CaretCurrentX   float32
-	CaretCurrentY   float32
-	CaretPulse      float32
-	ShakeTimer      float32
-	ShakeOffsetX    float32
-	ActiveKeys      map[rune]*ActiveKeyVisual
-	LastSpecialKey  string // "Space", "Backspace", etc.
-	SpecialKeyFade  float32
+	CaretTargetX   float32
+	CaretTargetY   float32
+	CaretCurrentX  float32
+	CaretCurrentY  float32
+	CaretPulse     float32
+	ShakeTimer     float32
+	ShakeOffsetX   float32
+	ActiveKeys     map[rune]*ActiveKeyVisual
+	LastSpecialKey string // "Space", "Backspace", etc.
+	SpecialKeyFade float32
 
 	// Progression celebration banner
 	UnlockBannerTimer float32
@@ -126,20 +126,20 @@ func NewAppState() *AppState {
 	tr := trainer.NewTrainerEngine(string(appLang), savedUnlocked, cfg.TargetWPM)
 
 	s := &AppState{
-		Config:         cfg,
-		Trainer:        tr,
-		Mode:           appMode,
-		Language:       appLang,
-		TestSubMode:    appSubMode,
-		TimeLimit:      cfg.TimeLimit,
-		WordLimit:      cfg.WordLimit,
-		Punctuation:    cfg.Punctuation,
-		LayoutQWERTY:   layouts.BuildQWERTY(),
-		LayoutJCUKEN:   layouts.BuildJCUKEN(),
-		ActiveKeys:     make(map[rune]*ActiveKeyVisual),
-		rng:            rand.New(rand.NewSource(time.Now().UnixNano())),
-		CaretCurrentX:  -100, // off-screen until first layout
-		CaretCurrentY:  -100,
+		Config:        cfg,
+		Trainer:       tr,
+		Mode:          appMode,
+		Language:      appLang,
+		TestSubMode:   appSubMode,
+		TimeLimit:     cfg.TimeLimit,
+		WordLimit:     cfg.WordLimit,
+		Punctuation:   cfg.Punctuation,
+		LayoutQWERTY:  layouts.BuildQWERTY(),
+		LayoutJCUKEN:  layouts.BuildJCUKEN(),
+		ActiveKeys:    make(map[rune]*ActiveKeyVisual),
+		rng:           rand.New(rand.NewSource(time.Now().UnixNano())),
+		CaretCurrentX: -100, // off-screen until first layout
+		CaretCurrentY: -100,
 	}
 
 	if s.TimeLimit <= 0 {
@@ -273,6 +273,37 @@ func (s *AppState) SwitchMode(m AppMode) {
 	go func() {
 		_ = s.Config.Save()
 	}()
+}
+
+// ToggleTrainerLetter includes or excludes a letter in the active exercise set.
+func (s *AppState) ToggleTrainerLetter(r rune) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.Mode != ModeTrainer || s.IsStatsOpen || !s.Trainer.ToggleRune(r) {
+		return
+	}
+	s.saveTrainerSelectionLocked()
+}
+
+// SelectAllTrainerLetters enables the full alphabet for the current language.
+func (s *AppState) SelectAllTrainerLetters() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.Mode != ModeTrainer || s.IsStatsOpen || !s.Trainer.SelectAllRunes() {
+		return
+	}
+	s.saveTrainerSelectionLocked()
+}
+
+func (s *AppState) saveTrainerSelectionLocked() {
+	if s.Language == LangRU {
+		s.Config.UnlockedRU = s.Trainer.GetUnlockedStrings()
+	} else {
+		s.Config.UnlockedEN = s.Trainer.GetUnlockedStrings()
+	}
+	s.UnlockBannerTimer = 0
+	s.resetSessionLocked()
+	_ = s.Config.Save()
 }
 
 // AdjustTargetWPM increments or decrements target WPM for trainer.
@@ -511,20 +542,6 @@ func (s *AppState) checkCompletion(now time.Time) {
 
 			for _, st := range s.Trainer.GetStatsCopy() {
 				s.Config.UpdateLetterStat(string(s.Language), string(st.Rune), st.CurrentWPM, st.Accuracy, st.TotalHits, st.CorrectHits)
-			}
-
-			// Check for letter unlocks!
-			newRune, unlocked := s.Trainer.CheckUnlock()
-			if unlocked {
-				s.UnlockBannerTimer = 3.5 // show for 3.5 seconds
-				s.UnlockBannerRune = newRune
-
-				// Save unlocked letters to config
-				if s.Language == LangRU {
-					s.Config.UnlockedRU = s.Trainer.GetUnlockedStrings()
-				} else {
-					s.Config.UnlockedEN = s.Trainer.GetUnlockedStrings()
-				}
 			}
 
 			go func() {

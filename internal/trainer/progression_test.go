@@ -89,3 +89,75 @@ func TestUnlockCondition(t *testing.T) {
 		t.Fatalf("Expected focus rune to become 's', got '%c'", tr.FocusRune)
 	}
 }
+
+func TestManualLetterSelection(t *testing.T) {
+	for _, tc := range []struct{ lang, selected, other, invalid string }{
+		{"en", "a", "z", "ё"},
+		{"ru", "ё", "ф", "a"},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			tr := NewTrainerEngine(tc.lang, []string{tc.selected}, 35)
+			selected, other := []rune(tc.selected)[0], []rune(tc.other)[0]
+			if tr.ToggleRune(selected) {
+				t.Fatal("must keep the last selected letter")
+			}
+			if tr.ToggleRune([]rune(tc.invalid)[0]) || tr.ToggleRune(' ') || tr.ToggleRune('1') {
+				t.Fatal("must reject characters outside the language alphabet")
+			}
+			tr.Stats[selected].AddSample(300*time.Millisecond, true)
+			if !tr.ToggleRune(other) || !tr.ToggleRune(selected) {
+				t.Fatal("must allow adding any letter and removing initial letters")
+			}
+			for _, r := range tr.GenerateExercise() {
+				if r != ' ' && r != other {
+					t.Fatalf("exercise contains unselected letter %q", r)
+				}
+			}
+			if !tr.ToggleRune(selected) || tr.Stats[selected].TotalHits != 1 {
+				t.Fatal("reselecting a letter must preserve its statistics")
+			}
+		})
+	}
+}
+
+func TestSelectAllLetters(t *testing.T) {
+	for _, tc := range []struct{ lang, alphabet string }{
+		{"en", "abcdefghijklmnopqrstuvwxyz"},
+		{"ru", "абвгдеёжзийклмнопрстуфхцчшщъыьэюя"},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			tr := NewTrainerEngine(tc.lang, nil, 35)
+			if !tr.SelectAllRunes() {
+				t.Fatal("must expand selection to all letters")
+			}
+			got := tr.GetUnlockedRunes()
+			if len(got) != len([]rune(tc.alphabet)) {
+				t.Fatalf("got %d letters, want %d", len(got), len([]rune(tc.alphabet)))
+			}
+			for _, r := range tc.alphabet {
+				if !tr.IsRuneUnlocked(r) {
+					t.Fatalf("missing letter %c", r)
+				}
+			}
+			if tr.SelectAllRunes() {
+				t.Fatal("selecting all twice should not change the exercise")
+			}
+		})
+	}
+}
+
+func TestSavedLetterSelectionValidation(t *testing.T) {
+	tr := NewTrainerEngine("ru", []string{"Ё", "ё", "a", "", "12", "аб"}, 35)
+	if got := string(tr.GetUnlockedRunes()); got != "ё" {
+		t.Fatalf("saved selection must be normalized and validated, got %q", got)
+	}
+	for _, r := range tr.GenerateExercise() {
+		if r != 'ё' && r != ' ' {
+			t.Fatalf("unexpected exercise letter %q", r)
+		}
+	}
+	fallback := NewTrainerEngine("en", []string{"!"}, 35)
+	if len(fallback.GenerateExercise()) == 0 {
+		t.Fatal("invalid saved selection must fall back to defaults")
+	}
+}

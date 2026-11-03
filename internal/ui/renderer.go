@@ -140,12 +140,12 @@ type UIRenderer struct {
 	FaceHero   *text.GoTextFace // ~38pt base (Results modal)
 
 	// Virtual Keyboard offscreen GPU cache
-	cachedKeyboard              *ebiten.Image
-	cachedKeyboardLang          string
-	cachedKeyboardMode          string
-	cachedKeyboardUnlockedCount int
-	cachedKeyboardScale         float32
-	cachedKeyboardW             float32
+	cachedKeyboard        *ebiten.Image
+	cachedKeyboardLang    string
+	cachedKeyboardMode    string
+	cachedKeyboardLetters string
+	cachedKeyboardScale   float32
+	cachedKeyboardW       float32
 
 	// Clickable UI regions
 	Clickables []ClickableRegion
@@ -533,6 +533,17 @@ func (r *UIRenderer) renderTrainerProgress(dst *ebiten.Image, s *state.AppState,
 	sepX := btnPlusX + r.S(42)
 	vector.StrokeLine(dst, sepX, topY+r.S(8), sepX, topY+r.S(36), 1, ColorBorderSub, false)
 
+	// Whole alphabet shortcut; individual letters are selected on the keyboard.
+	allX := screenW - r.S(154)
+	DrawRoundedRect(dst, allX, topY+r.S(8), r.S(106), r.S(28), r.S(6), ColorSurface)
+	StrokeRoundedRect(dst, allX, topY+r.S(8), r.S(106), r.S(28), r.S(6), 1, ColorBorder)
+	DrawText(dst, "All letters", r.FaceButton, allX+r.S(18), topY+r.S(13), ColorAccent)
+	if !s.IsStatsOpen {
+		r.RegisterClickable("btn_all_letters", allX, topY+r.S(8), r.S(106), r.S(28), func() {
+			s.SelectAllTrainerLetters()
+		})
+	}
+
 	// Letter Mastery Badges with live mini progress bars
 	badgesStartX := sepX + r.S(16)
 	stats := s.Trainer.GetStatsCopy()
@@ -540,7 +551,7 @@ func (r *UIRenderer) renderTrainerProgress(dst *ebiten.Image, s *state.AppState,
 	badgeSpacing := r.S(44)
 	for i, st := range stats {
 		bx := badgesStartX + float32(i)*badgeSpacing
-		if bx+r.S(40) > screenW-r.S(48) {
+		if bx+r.S(40) > allX-r.S(12) {
 			break
 		}
 
@@ -864,7 +875,7 @@ func (r *UIRenderer) renderTextArea(dst *ebiten.Image, s *state.AppState, screen
 	caretX := s.CaretCurrentX
 	caretY := s.CaretCurrentY
 	if caretX > boxX+r.S(10) && caretX < boxX+boxW-r.S(10) && caretY >= topY+r.S(10) && caretY <= topY+height-r.S(20) {
-		pulse := float32((math.Sin(float64(s.CaretPulse)) + 1.0)*0.25 + 0.5)
+		pulse := float32((math.Sin(float64(s.CaretPulse))+1.0)*0.25 + 0.5)
 		caretAlpha := uint8(pulse * 255)
 		caretColor := RGBAWithAlpha(ColorCaret, caretAlpha)
 
@@ -896,7 +907,7 @@ func (r *UIRenderer) buildCachedKeyboard(s *state.AppState, screenW float32) {
 	r.cachedKeyboard = ebiten.NewImage(cacheW, cacheH)
 	r.cachedKeyboardLang = string(s.Language)
 	r.cachedKeyboardMode = string(s.Mode)
-	r.cachedKeyboardUnlockedCount = len(s.Trainer.UnlockedRunes)
+	r.cachedKeyboardLetters = string(s.Trainer.GetUnlockedRunes())
 	r.cachedKeyboardScale = r.Scale
 	r.cachedKeyboardW = screenW
 
@@ -917,9 +928,9 @@ func (r *UIRenderer) buildCachedKeyboard(s *state.AppState, screenW float32) {
 				w = unitW
 			}
 
-			// In Trainer mode, check if key is currently unlocked
+			// In Trainer mode, dim letters outside the selected set
 			isLocked := false
-			if s.Mode == state.ModeTrainer && !k.IsSpecial {
+			if s.Mode == state.ModeTrainer && !k.IsSpecial && k.Primary != ' ' {
 				if !s.Trainer.IsRuneUnlocked(k.Primary) {
 					isLocked = true
 				}
@@ -971,11 +982,16 @@ func (r *UIRenderer) renderVirtualKeyboard(dst *ebiten.Image, s *state.AppState,
 		return
 	}
 
+	if s.Mode == state.ModeTrainer {
+		hint := fmt.Sprintf("Click letters to select  ·  %d selected  ·  Keep at least one", len(s.Trainer.GetUnlockedRunes()))
+		DrawText(dst, hint, r.FaceSmall, r.S(160), topY-r.S(18), ColorTextMuted)
+	}
+
 	// 1. Rebuild keyboard cache if needed
 	if r.cachedKeyboard == nil ||
 		r.cachedKeyboardLang != string(s.Language) ||
 		r.cachedKeyboardMode != string(s.Mode) ||
-		r.cachedKeyboardUnlockedCount != len(s.Trainer.UnlockedRunes) ||
+		r.cachedKeyboardLetters != string(s.Trainer.GetUnlockedRunes()) ||
 		r.cachedKeyboardScale != r.Scale ||
 		r.cachedKeyboardW != screenW {
 		r.buildCachedKeyboard(s, screenW)
@@ -1018,6 +1034,13 @@ func (r *UIRenderer) renderVirtualKeyboard(dst *ebiten.Image, s *state.AppState,
 			w := k.WidthRatio*unitW + (k.WidthRatio-1.0)*gap
 			if w < unitW {
 				w = unitW
+			}
+
+			if s.Mode == state.ModeTrainer && !s.IsStatsOpen && unicode.IsLetter(k.Primary) {
+				letter := k.Primary
+				r.RegisterClickable("trainer_letter_"+string(letter), rowX, curY, w, keyH, func() {
+					s.ToggleTrainerLetter(letter)
+				})
 			}
 
 			lowPrimary := unicode.ToLower(k.Primary)
