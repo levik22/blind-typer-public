@@ -5,6 +5,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 )
 
@@ -79,17 +81,32 @@ func DefaultConfig() *Config {
 	}
 }
 
-// GetConfigFilePath returns absolute path to config file (either next to executable or in ~/.config/blindtyper).
+// GetConfigFilePath returns the location of the writable settings file.
 func GetConfigFilePath() string {
+	path, _ := configFilePaths()
+	return path
+}
+
+func configFilePaths() (path, legacyPath string) {
 	if exe, err := os.Executable(); err == nil {
 		exeDir := filepath.Dir(exe)
 		p := filepath.Join(exeDir, ConfigFileName)
-		testP := filepath.Join(exeDir, ".config_test")
-		if err := os.WriteFile(testP, []byte(""), 0644); err == nil {
-			_ = os.Remove(testP)
-			return p
+		contents := filepath.Dir(exeDir)
+		if runtime.GOOS == "darwin" && filepath.Base(exeDir) == "MacOS" &&
+			filepath.Base(contents) == "Contents" &&
+			strings.EqualFold(filepath.Ext(filepath.Dir(contents)), ".app") {
+			return userConfigFilePath(), p
+		}
+		if f, err := os.CreateTemp(exeDir, ".config-test-*"); err == nil {
+			_ = f.Close()
+			_ = os.Remove(f.Name())
+			return p, ""
 		}
 	}
+	return userConfigFilePath(), ""
+}
+
+func userConfigFilePath() string {
 	if dir, err := os.UserConfigDir(); err == nil {
 		appDir := filepath.Join(dir, "blindtyper")
 		_ = os.MkdirAll(appDir, 0755)
@@ -100,13 +117,22 @@ func GetConfigFilePath() string {
 
 // LoadConfig reads config from local file or returns defaults.
 func LoadConfig() *Config {
+	return loadConfig(configFilePaths())
+}
+
+func loadConfig(path, legacyPath string) *Config {
 	cfg := DefaultConfig()
-	path := GetConfigFilePath()
 
 	data, err := os.ReadFile(path)
+	migrate := os.IsNotExist(err) && legacyPath != ""
+	if migrate {
+		data, err = os.ReadFile(legacyPath)
+	}
 	if err != nil {
 		// If file doesn't exist, create it with defaults
-		_ = cfg.Save()
+		if os.IsNotExist(err) {
+			_ = cfg.save(path)
+		}
 		return cfg
 	}
 
@@ -137,11 +163,18 @@ func LoadConfig() *Config {
 		cfg.Stats.LetterStatsRU = make(map[string]LetterStatRecord)
 	}
 
+	if migrate {
+		_ = cfg.save(path)
+	}
 	return cfg
 }
 
 // Save writes the config to disk in a thread-safe manner.
 func (c *Config) Save() error {
+	return c.save(GetConfigFilePath())
+}
+
+func (c *Config) save(path string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -150,7 +183,6 @@ func (c *Config) Save() error {
 		return err
 	}
 
-	path := GetConfigFilePath()
 	tmpFile := path + ".tmp"
 	if err := os.WriteFile(tmpFile, data, 0644); err != nil {
 		return err

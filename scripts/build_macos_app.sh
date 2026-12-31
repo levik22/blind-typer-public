@@ -36,6 +36,7 @@ if [ ! -f "assets/AppIcon.icns" ]; then
 fi
 
 cp assets/AppIcon.icns "${RESOURCES}/AppIcon.icns"
+cp LICENSE THIRD_PARTY_NOTICES.txt "${RESOURCES}/"
 
 # 4. Create Info.plist
 cat << 'EOF' > "${CONTENTS}/Info.plist"
@@ -56,11 +57,11 @@ cat << 'EOF' > "${CONTENTS}/Info.plist"
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>0.3.1</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>0.3.1</string>
     <key>LSMinimumSystemVersion</key>
-    <string>11.0</string>
+    <string>13.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
@@ -81,7 +82,7 @@ lipo -create -output "${MACOS}/blindtyper" blindtyper-arm64 blindtyper-amd64
 rm -f blindtyper-arm64 blindtyper-amd64
 chmod +x "${MACOS}/blindtyper"
 
-# 6. Ad-hoc codesign bundle so macOS Gatekeeper approves it
+# 6. Apply a local signature to the universal bundle
 echo "🔏 Signing application bundle (ad-hoc)..."
 codesign --force --deep --sign - "${APP_BUNDLE}"
 

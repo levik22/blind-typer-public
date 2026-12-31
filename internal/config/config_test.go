@@ -7,6 +7,30 @@ import (
 	"testing"
 )
 
+func TestLoadConfigMigratesBundleSettings(t *testing.T) {
+	legacyPath := filepath.Join(t.TempDir(), ConfigFileName)
+	path := filepath.Join(t.TempDir(), ConfigFileName)
+	legacy := DefaultConfig()
+	legacy.Language = "ru"
+	legacy.Stats.TotalSessions = 12
+	if err := legacy.save(legacyPath); err != nil {
+		t.Fatal(err)
+	}
+
+	got := loadConfig(path, legacyPath)
+	if got.Language != "ru" || got.Stats.TotalSessions != 12 {
+		t.Fatalf("unexpected migrated settings: language %q, sessions %d", got.Language, got.Stats.TotalSessions)
+	}
+
+	legacy.Stats.TotalSessions = 3
+	if err := legacy.save(legacyPath); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadConfig(path, legacyPath); got.Stats.TotalSessions != 12 {
+		t.Fatalf("existing user settings were replaced: got %d sessions", got.Stats.TotalSessions)
+	}
+}
+
 func TestRecordSession(t *testing.T) {
 	cfg := DefaultConfig()
 
@@ -103,10 +127,10 @@ func TestConfigSaveAndLoad(t *testing.T) {
 	origCfg := DefaultConfig()
 	origCfg.RecordSession(SessionRecord{
 		Timestamp: "2026-10-15 21:00",
-		Mode:     "Trainer",
-		Language: "ru",
-		WPM:      42.5,
-		Accuracy: 98.2,
+		Mode:      "Trainer",
+		Language:  "ru",
+		WPM:       42.5,
+		Accuracy:  98.2,
 	})
 
 	testFile := filepath.Join(tmpDir, "config.json")

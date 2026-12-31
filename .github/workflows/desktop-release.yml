@@ -1,0 +1,40 @@
+name: Build Blind Typer release
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: macos-26
+    timeout-minutes: 20
+    env:
+      RELEASE_TAG: v0.3.1
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/v0.3.1
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Run Go tests
+        run: go test ./...
+      - name: Package macOS and Windows
+        shell: bash
+        run: |
+          bash scripts/build_macos_app.sh
+          codesign --verify --deep --strict 'Blind Typer.app'
+          lipo 'Blind Typer.app/Contents/MacOS/blindtyper' -verify_arch x86_64 arm64
+          mv 'Blind Typer.zip' "Blind-Typer-${RELEASE_TAG}-macOS-universal.zip"
+          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -H=windowsgui" -o "Blind-Typer-${RELEASE_TAG}-Windows-x64.exe" .
+          file "Blind-Typer-${RELEASE_TAG}-Windows-x64.exe"
+      - name: Attach both packages to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "$RELEASE_TAG" "Blind-Typer-${RELEASE_TAG}-macOS-universal.zip" "Blind-Typer-${RELEASE_TAG}-Windows-x64.exe" --clobber
+          gh release view "$RELEASE_TAG" --json assets --jq '.assets[] | [.name, .state, .size] | @tsv'

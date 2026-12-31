@@ -1,7 +1,10 @@
 package main
 
 import (
+	_ "embed"
+	"fmt"
 	"log"
+	"os"
 	"time"
 
 	"github.com/hajimehoshi/ebiten/v2"
@@ -15,6 +18,12 @@ const (
 	BaseScreenWidth  = 1280
 	BaseScreenHeight = 800
 )
+
+//go:embed LICENSE
+var projectLicense string
+
+//go:embed THIRD_PARTY_NOTICES.txt
+var thirdPartyNotices string
 
 type Game struct {
 	state      *state.AppState
@@ -137,6 +146,11 @@ func (g *Game) Layout(outsideWidth, outsideHeight int) (screenWidth, screenHeigh
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--licenses" {
+		fmt.Printf("%s\n%s", projectLicense, thirdPartyNotices)
+		return
+	}
+
 	ebiten.SetWindowSize(BaseScreenWidth, BaseScreenHeight)
 	ebiten.SetWindowTitle("Blind Typer — Minimalist Touch Typing & Speed Test")
 	ebiten.SetWindowResizingMode(ebiten.WindowResizingModeEnabled)
